@@ -26,10 +26,6 @@ enum class ProFeature(val title: String, val description: String) {
     READING_STATS("Reading Streaks & Insights", "Track daily reading minutes, pages turned, and long-term streaks.")
 }
 
-/**
- * Fix 10: Honest local feature manager — all features run directly for the local user
- * without fake paywalls or PRO badges.
- */
 object ProFeatureManager {
     private val _isProUser = MutableStateFlow(true)
     val isProUser: StateFlow<Boolean> = _isProUser.asStateFlow()
@@ -112,7 +108,6 @@ val DESIGNER_READER_PRESETS = listOf(
     )
 )
 
-// Fix 11: Delegates directly to the single canonical AffiliateConfig builder in AudiobookRepository
 fun buildFixedPartnerLinksForBook(title: String, author: String): List<StoreLinkOption> {
     return AffiliateConfig.buildPartnerLinksForBook(title, author)
 }
@@ -132,7 +127,6 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     var isLoadingEbook by mutableStateOf(false)
     var isEbookReaderFullScreen by mutableStateOf(false)
 
-    // Fix 4: Keep Screen Awake setting (default ON) for eBook Reader & Car Mode
     var keepScreenAwake by mutableStateOf(repository.getPreferences().getBoolean("keep_screen_awake", true))
 
     var ebookFontSizeSp by mutableFloatStateOf(repository.getPreferences().getFloat("ebook_font_sp", 18f))
@@ -159,6 +153,12 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     var duration by mutableLongStateOf(0L)
     var currentBookTrackDurations by mutableStateOf<List<Long>>(emptyList())
     var totalListenMs by mutableLongStateOf(repository.getPreferences().getLong("total_listen_ms", 0L))
+
+    // Item 2: Session-only A-B Repeat state
+    var repeatPointAMs by mutableStateOf<Long?>(null)
+    var repeatPointBMs by mutableStateOf<Long?>(null)
+    var repeatPointATrackIndex by mutableIntStateOf(-1)
+    var repeatABEnabled by mutableStateOf(false)
 
     var isPlayerFullScreen by mutableStateOf(false)
     var isCarModeActive by mutableStateOf(false)
@@ -207,27 +207,50 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     init {
         AudiobookPlaybackService.syncInitialTotalListenMs(totalListenMs)
         viewModelScope.launch {
-            AudiobookPlaybackService.sleepTimerActiveFlow.collect { active ->
-                sleepTimerActive = active
-            }
+            AudiobookPlaybackService.sleepTimerActiveFlow.collect { active -> sleepTimerActive = active }
         }
         viewModelScope.launch {
-            AudiobookPlaybackService.sleepTimeRemainingMsFlow.collect { rem ->
-                sleepTimeRemaining = rem
-            }
+            AudiobookPlaybackService.sleepTimeRemainingMsFlow.collect { rem -> sleepTimeRemaining = rem }
         }
         viewModelScope.launch {
-            AudiobookPlaybackService.sleepEndAtChapterFlow.collect { eoc ->
-                sleepEndAtChapter = eoc
-            }
+            AudiobookPlaybackService.sleepEndAtChapterFlow.collect { eoc -> sleepEndAtChapter = eoc }
         }
         viewModelScope.launch {
             AudiobookPlaybackService.totalListenMsFlow.collect { serviceListenMs ->
-                if (serviceListenMs > totalListenMs) {
-                    totalListenMs = serviceListenMs
-                }
+                if (serviceListenMs > totalListenMs) totalListenMs = serviceListenMs
             }
         }
+    }
+
+    fun setRepeatPointA(trackIndex: Int, positionMs: Long) {
+        repeatPointATrackIndex = trackIndex.coerceAtLeast(0)
+        repeatPointAMs = positionMs.coerceAtLeast(0L)
+        repeatPointBMs = null
+        repeatABEnabled = false
+    }
+
+    fun setRepeatPointB(trackIndex: Int, positionMs: Long) {
+        val a = repeatPointAMs ?: return
+        val safePos = positionMs.coerceAtLeast(0L)
+        if (trackIndex == repeatPointATrackIndex && safePos > a + 500L) {
+            repeatPointBMs = safePos
+            repeatABEnabled = true
+        } else if (trackIndex == repeatPointATrackIndex && safePos < a - 500L) {
+            repeatPointBMs = a
+            repeatPointAMs = safePos
+            repeatABEnabled = true
+        }
+    }
+
+    fun clearRepeatAB() {
+        repeatPointAMs = null
+        repeatPointBMs = null
+        repeatPointATrackIndex = -1
+        repeatABEnabled = false
+    }
+
+    fun findNextInSeries(book: Audiobook): Audiobook? {
+        return repository.findNextBookInSeries(book, books)
     }
 
     fun setKeepScreenAwakeEnabled(enabled: Boolean) {
@@ -376,7 +399,9 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
                 if (formatFilter == "EBOOK" && query.isBlank()) "FREE_CLASSICS" else effectiveQuery
             )
             discoveryBooks = if (formatFilter == "AUDIOBOOK") {
-                val audioOnly = rawResults.filter { it.formatLabel.contains("Audio", ignoreCase = true) }
+                val audioOnly = rawResults.filter {
+                    it.formatLabel.contains("Audio", ignoreCase = true) || it.audioDownloadUrl.isNotBlank()
+                }
                 audioOnly.ifEmpty { rawResults }
             } else {
                 val ebookOnly = rawResults.filter {
@@ -402,6 +427,23 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
                 coverRevision++
             }
             onResult(downloadedEbook)
+        }
+    }
+
+    // Item 7: Download verified direct LibriVox MP3/M4B audio into the audiobook library
+    fun downloadLibrivoxAudiobook(book: DiscoveryBook, onResult: (Audiobook?) -> Unit = {}) {
+        if (downloadingBookId != null) return
+        downloadingBookId = book.id
+        viewModelScope.launch {
+            val downloadedBook = repository.downloadLibrivoxAudiobook(book)
+            downloadingBookId = null
+            if (downloadedBook != null) {
+                books = repository.loadBooksCache()
+                updateShelfMode("AUDIO")
+                coverRevision++
+                progressRevision++
+            }
+            onResult(downloadedBook)
         }
     }
 
@@ -447,14 +489,6 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
         }
     }
 
-    fun saveEbookCharOffset(charOffset: Int) {
-        val safeOffset = charOffset.coerceAtLeast(0)
-        currentEbookCharOffset = safeOffset
-        if (currentEbookId.isNotEmpty()) {
-            repository.getPreferences().edit().putInt("ebook_char_offset_$currentEbookId", safeOffset).apply()
-        }
-    }
-
     fun updateEbookFontSize(newSizeSp: Float) {
         val clamped = newSizeSp.coerceIn(13f, 30f)
         ebookFontSizeSp = clamped
@@ -475,6 +509,9 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     }
 
     fun selectBookMetadata(book: Audiobook, isDifferentBook: Boolean) {
+        if (isDifferentBook) {
+            clearRepeatAB()
+        }
         currentBookId = book.id
         applyBookSpecificSpeed(book.id)
         refreshBookmarks()
@@ -585,12 +622,8 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
         viewModelScope.launch {
             val bmp = repository.saveCustomCoverArt(bookId, uri)
             if (bmp != null) {
-                if (currentBookId == bookId) {
-                    currentCoverArt = bmp
-                }
-                if (currentEbookId == bookId) {
-                    currentEbookCoverArt = bmp
-                }
+                if (currentBookId == bookId) currentCoverArt = bmp
+                if (currentEbookId == bookId) currentEbookCoverArt = bmp
                 coverRevision++
                 onResult(true)
             } else {
@@ -613,12 +646,8 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     fun selectOnlineCoverCandidate(bookId: String, candidate: CoverSearchCandidate, onDone: () -> Unit = {}) {
         viewModelScope.launch {
             val bmp = repository.applyCoverSearchCandidate(bookId, candidate)
-            if (currentBookId == bookId) {
-                currentCoverArt = bmp
-            }
-            if (currentEbookId == bookId) {
-                currentEbookCoverArt = bmp
-            }
+            if (currentBookId == bookId) currentCoverArt = bmp
+            if (currentEbookId == bookId) currentEbookCoverArt = bmp
             coverRevision++
             onDone()
         }
@@ -628,9 +657,7 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
         viewModelScope.launch {
             val bmp = repository.fetchAndSaveOnlineCoverArt(book)
             if (bmp != null) {
-                if (currentBookId == book.id) {
-                    currentCoverArt = bmp
-                }
+                if (currentBookId == book.id) currentCoverArt = bmp
                 coverRevision++
                 onResult(true)
             } else {
@@ -651,9 +678,7 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
                     val fetched = repository.fetchAndSaveOnlineCoverArt(book)
                     if (fetched != null) {
                         updatedCount++
-                        if (currentBookId == book.id) {
-                            currentCoverArt = fetched
-                        }
+                        if (currentBookId == book.id) currentCoverArt = fetched
                         coverRevision++
                     }
                 }
@@ -665,9 +690,7 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
                     val fetched = repository.fetchAndSaveOnlineEbookCoverArt(ebook)
                     if (fetched != null) {
                         updatedCount++
-                        if (currentEbookId == ebook.id) {
-                            currentEbookCoverArt = fetched
-                        }
+                        if (currentEbookId == ebook.id) currentEbookCoverArt = fetched
                         coverRevision++
                     }
                 }

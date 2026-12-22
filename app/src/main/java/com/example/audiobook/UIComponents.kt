@@ -125,6 +125,11 @@ fun formatTime(ms: Long): String {
     }
 }
 
+private fun speedAdjustedMs(remainingAudioMs: Long, speed: Float): Long {
+    val safeSpeed = speed.coerceIn(0.5f, 3.0f)
+    return (remainingAudioMs.coerceAtLeast(0L) / safeSpeed).toLong()
+}
+
 @Composable
 fun SymmetricalSkipIcon(
     seconds: Int,
@@ -513,7 +518,6 @@ val QUOTE_CARD_TEMPLATES = listOf(
     )
 )
 
-// Fix 13: Read & write eBook highlights directly via library.json in AudiobookRepository
 private fun loadAllEbookHighlights(repository: AudiobookRepository): List<EbookHighlight> {
     val list = mutableListOf<EbookHighlight>()
     try {
@@ -3175,6 +3179,10 @@ fun EpubReaderScreen(
     var showCustomizeLayoutDrawer by remember { mutableStateOf(false) }
     var showCustomThemeBuilder by remember { mutableStateOf(false) }
 
+    // Item 4: Search in this book state
+    var showInBookSearchDialog by remember { mutableStateOf(false) }
+    var inBookSearchQuery by remember { mutableStateOf("") }
+
     var dualPageSpreadEnabled by remember { mutableStateOf(prefs.getBoolean("ebook_dual_page_spread", true)) }
     var edgeBrightnessEnabled by remember { mutableStateOf(prefs.getBoolean("ebook_edge_brightness", true)) }
     var readerBrightness by remember { mutableFloatStateOf(prefs.getFloat("ebook_brightness_level", 0.80f)) }
@@ -3220,6 +3228,32 @@ fun EpubReaderScreen(
     var availableTtsVoices by remember { mutableStateOf<List<Voice>>(emptyList()) }
     var selectedVoiceName by remember { mutableStateOf(prefs.getString("ebook_tts_voice_name", "") ?: "") }
     var showVoicePickerDialog by remember { mutableStateOf(false) }
+
+    fun lookupWordInDictionary(word: String) {
+        val cleanWord = word.trim(Char::isLetterOrDigit).trim()
+        if (cleanWord.isBlank()) return
+        try {
+            val intent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_PROCESS_TEXT, cleanWord)
+                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+            }
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+                return
+            }
+        } catch (_: Throwable) {}
+        try {
+            val dictIntent = Intent("android.intent.action.DEFINE").apply {
+                putExtra("android.intent.extra.TEXT", cleanWord)
+            }
+            if (dictIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(dictIntent)
+                return
+            }
+        } catch (_: Throwable) {}
+        Toast.makeText(context, "No dictionary app installed for \"$cleanWord\".", Toast.LENGTH_SHORT).show()
+    }
 
     LaunchedEffect(ebook.id) {
         recordReadingActivity(prefs, pagesAdded = 0, minutesAdded = 0)
@@ -3358,7 +3392,6 @@ fun EpubReaderScreen(
         mutableStateOf(prefs.getBoolean("pdf_original_page_mode", false))
     }
 
-    // Fix 3: Track both subPageIndex and character offset inside the chapter so resume & font changes preserve position
     var subPageIndex by remember(ebook.id, currentChapterIndex) { mutableIntStateOf(0) }
     var activeCharOffset by remember(ebook.id, currentChapterIndex) {
         mutableIntStateOf(repository.getEbookCharOffset(ebook.id))
@@ -3471,21 +3504,10 @@ fun EpubReaderScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isWideScreen && !isVisualPageMode) {
-                            IconButton(
-                                onClick = {
-                                    dualPageSpreadEnabled = !dualPageSpreadEnabled
-                                    prefs.edit().putBoolean("ebook_dual_page_spread", dualPageSpreadEnabled).apply()
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = if (useDualSpread) Icons.Default.MenuBook else Icons.Default.Article,
-                                    contentDescription = "Toggle Dual-Page Spread",
-                                    tint = accentColor
-                                )
-                            }
-                        }
                         if (!isVisualPageMode) {
+                            IconButton(onClick = { showInBookSearchDialog = true }) {
+                                Icon(Icons.Default.Search, contentDescription = "Search in book", tint = accentColor)
+                            }
                             IconButton(
                                 onClick = {
                                     isTtsBarVisible = !isTtsBarVisible
@@ -3502,9 +3524,7 @@ fun EpubReaderScreen(
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = { showQuotesHubSheet = true }
-                        ) {
+                        IconButton(onClick = { showQuotesHubSheet = true }) {
                             Icon(Icons.Default.FormatQuote, contentDescription = "Quotes & Highlights Hub", tint = accentColor)
                         }
                         IconButton(onClick = { showTocDialog = true }) {
@@ -3569,7 +3589,6 @@ fun EpubReaderScreen(
                     )
                 }
 
-                // Fix 3: Compute starting character offset of each subPage inside the chapter
                 val subPageCharOffsets = remember(subPages) {
                     val offsets = IntArray(subPages.size)
                     var running = 0
@@ -3580,7 +3599,6 @@ fun EpubReaderScreen(
                     offsets.toList()
                 }
 
-                // Fix 3: Restore subPageIndex from saved character offset on open or font/layout reflow
                 LaunchedEffect(subPages, subPageCharOffsets, currentChapterIndex, useDualSpread) {
                     if (pendingReturnSubPage >= 0) {
                         val target = pendingReturnSubPage.coerceIn(0, subPages.lastIndex.coerceAtLeast(0))
@@ -4101,6 +4119,13 @@ fun EpubReaderScreen(
                                         }
 
                                         if (pressDurationMs >= 360L && tappedPara != null) {
+                                            // Item 4: Single-word long-press dictionary lookup + passage selection
+                                            val fracX = ((startX - tappedPara.rect.left) / (tappedPara.rect.width().coerceAtLeast(1f))).coerceIn(0f, 1f)
+                                            val words = tappedPara.text.split(Regex("\\s+")).filter { it.isNotBlank() }
+                                            if (words.isNotEmpty()) {
+                                                val wordIdx = (fracX * words.size).toInt().coerceIn(0, words.lastIndex)
+                                                lookupWordInDictionary(words[wordIdx])
+                                            }
                                             selectedPassageText = tappedPara.text
                                         } else if (tappedHotspot != null) {
                                             if (tappedHotspot.footnoteBody != null) {
@@ -4702,6 +4727,71 @@ fun EpubReaderScreen(
                 }
             }
         }
+    }
+
+    // Item 4: Search in this book dialog
+    if (showInBookSearchDialog) {
+        val hits = remember(inBookSearchQuery, resolvedChapters) {
+            val q = inBookSearchQuery.trim()
+            if (q.length < 2) emptyList()
+            else {
+                val found = mutableListOf<Triple<Int, String, Int>>()
+                resolvedChapters.forEach { chap ->
+                    val idx = chap.bodyText.indexOf(q, ignoreCase = true)
+                    if (idx >= 0) {
+                        val start = (idx - 35).coerceAtLeast(0)
+                        val end = (idx + q.length + 55).coerceAtMost(chap.bodyText.length)
+                        val snippet = chap.bodyText.substring(start, end).replace('\n', ' ').trim()
+                        found.add(Triple(chap.index, "${chap.title}: …$snippet…", idx))
+                    }
+                }
+                found.take(25)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showInBookSearchDialog = false },
+            title = { Text("Search in This Book", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = inBookSearchQuery,
+                        onValueChange = { inBookSearchQuery = it },
+                        placeholder = { Text("Find word or phrase...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (inBookSearchQuery.trim().length >= 2 && hits.isEmpty()) {
+                        Text("No matches in loaded chapters.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        Column(
+                            modifier = Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            hits.forEach { (chapIdx, snippet, charOffset) ->
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        showInBookSearchDialog = false
+                                        activeCharOffset = charOffset
+                                        repository.saveEbookProgress(ebook.id, chapIdx, resolvedChapters.size, charOffset)
+                                        onSelectChapter(chapIdx)
+                                    },
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                                ) {
+                                    Text(
+                                        text = snippet,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showInBookSearchDialog = false }) { Text("Close") }
+            }
+        )
     }
 
     if (showVoicePickerDialog) {
@@ -5619,6 +5709,10 @@ fun NowPlayingScreen(
     isDarkTheme: Boolean,
     playerVolume: Float,
     playbackSpeed: Float,
+    repeatPointAMs: Long? = null,
+    repeatPointBMs: Long? = null,
+    repeatABEnabled: Boolean = false,
+    nextInSeriesBook: Audiobook? = null,
     isEmbeddedPane: Boolean = false,
     onOpenDrawer: () -> Unit,
     onBackToBookshelf: () -> Unit,
@@ -5629,6 +5723,10 @@ fun NowPlayingScreen(
     onSkipNextChapter: () -> Unit,
     onQuickRewind: () -> Unit,
     onQuickForward: () -> Unit,
+    onSetRepeatA: () -> Unit = {},
+    onSetRepeatB: () -> Unit = {},
+    onClearRepeatAB: () -> Unit = {},
+    onPlayNextInSeries: (Audiobook) -> Unit = {},
     onToggleSilenceTrim: () -> Unit,
     onOpenSleepMenu: () -> Unit,
     onToggleTheme: () -> Unit,
@@ -5656,6 +5754,9 @@ fun NowPlayingScreen(
     } else {
         duration.coerceAtLeast(1L)
     }
+
+    val chapterRemainingClockMs = speedAdjustedMs((sliderDurationMs - sliderPositionMs).coerceAtLeast(0L), playbackSpeed)
+    val bookRemainingClockMs = speedAdjustedMs((totalDur - totalRead).coerceAtLeast(0L), playbackSpeed)
 
     var isDraggingSlider by remember { mutableStateOf(false) }
     var dragSliderValue by remember { mutableFloatStateOf(0f) }
@@ -5724,9 +5825,14 @@ fun NowPlayingScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    // Item 1: Speed-adjusted chapter & book remaining clock time
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(formatTime(activeSliderValue.toLong()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("-${formatTime((sliderDurationMs - activeSliderValue.toLong()).coerceAtLeast(0L))}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            text = "Ch -${formatTime(chapterRemainingClockMs)} • Book -${formatTime(bookRemainingClockMs)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
 
                     Spacer(Modifier.height(8.dp))
@@ -5774,7 +5880,64 @@ fun NowPlayingScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(8.dp))
+
+                    // Item 2: Single-row session-only A-B Repeat controls
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = repeatPointAMs != null,
+                            onClick = onSetRepeatA,
+                            label = {
+                                Text(
+                                    text = if (repeatPointAMs != null) "A: ${formatTime(repeatPointAMs)}" else "Set A",
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = repeatABEnabled,
+                            onClick = onSetRepeatB,
+                            label = {
+                                Text(
+                                    text = if (repeatPointBMs != null) "B: ${formatTime(repeatPointBMs)}" else "Set B",
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (repeatPointAMs != null || repeatPointBMs != null || repeatABEnabled) {
+                            IconButton(onClick = onClearRepeatAB, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear A-B Loop", tint = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+
+                    // Item 6: Next in series button when another book in the series exists
+                    if (nextInSeriesBook != null) {
+                        Spacer(Modifier.height(6.dp))
+                        FilledTonalButton(
+                            onClick = { onPlayNextInSeries(nextInSeriesBook) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.SkipNext, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Next in series: ${nextInSeriesBook.title}",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

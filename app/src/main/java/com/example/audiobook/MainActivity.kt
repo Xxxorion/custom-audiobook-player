@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -466,6 +468,7 @@ fun FablewoodAudiobookApp(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val serviceAudioSessionId by AudiobookPlaybackService.audioSessionIdFlow.collectAsState()
 
     var targetCoverItemId by remember { mutableStateOf("") }
     var targetCoverBookTitle by remember { mutableStateOf("") }
@@ -503,7 +506,6 @@ fun FablewoodAudiobookApp(
         Log.i(TAG, "POST_NOTIFICATIONS permission result: $granted")
     }
 
-    // Fix 12: Export & Import Library Backup (.zip) Launchers
     val exportBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
     ) { destUri ->
@@ -554,6 +556,28 @@ fun FablewoodAudiobookApp(
             context.startActivity(intent)
         } catch (t: Throwable) {
             Toast.makeText(context, "Could not open browser link", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openSystemEqualizer() {
+        val sessionId = serviceAudioSessionId
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) {
+            Toast.makeText(context, "Start playing an audiobook to open the equalizer.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL).apply {
+                putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
+                putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
+                putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+            }
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+            } else {
+                Toast.makeText(context, "No built-in equalizer found on this device.", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Throwable) {
+            Toast.makeText(context, "No built-in equalizer found on this device.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -735,6 +759,10 @@ fun FablewoodAudiobookApp(
         viewModel.ebooks.find { it.id == viewModel.currentEbookId } ?: viewModel.ebooks.firstOrNull()
     }
 
+    val nextInSeriesBook = remember(activeBook, viewModel.books) {
+        activeBook?.let { viewModel.findNextInSeries(it) }
+    }
+
     val customCoverLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { selectedUri ->
             if (targetCoverItemId.isNotEmpty()) {
@@ -890,20 +918,32 @@ fun FablewoodAudiobookApp(
         }
     }
 
-    // Fix 1: Activity only mirrors player position for the UI; AudiobookPlaybackService is the source of truth
-    LaunchedEffect(viewModel.isPlaying) {
+    // Activity mirrors player position + enforces session-only A-B Repeat loop
+    LaunchedEffect(viewModel.isPlaying, viewModel.repeatABEnabled, viewModel.repeatPointAMs, viewModel.repeatPointBMs) {
         while (viewModel.isPlaying) {
-            viewModel.currentTrackIndex = player.currentMediaItemIndex
-            viewModel.currentPosition = player.currentPosition.coerceAtLeast(0L)
+            val trackIdx = player.currentMediaItemIndex.coerceAtLeast(0)
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            viewModel.currentTrackIndex = trackIdx
+            viewModel.currentPosition = pos
             if (player.duration > 0L) {
                 viewModel.duration = player.duration.coerceAtLeast(0L)
             }
+
+            val aMs = viewModel.repeatPointAMs
+            val bMs = viewModel.repeatPointBMs
+            if (viewModel.repeatABEnabled && aMs != null && bMs != null && trackIdx == viewModel.repeatPointATrackIndex) {
+                if (pos >= bMs) {
+                    player.seekTo(trackIdx, aMs)
+                    viewModel.currentPosition = aMs
+                }
+            }
+
             val latestCompletedCount = viewModel.repository.loadCompletedBookIds().size
             if (latestCompletedCount != viewModel.completedBooksCount) {
                 viewModel.completedBooksCount = latestCompletedCount
                 viewModel.progressRevision++
             }
-            delay(500L)
+            delay(250L)
         }
     }
 
@@ -1044,7 +1084,6 @@ fun FablewoodAudiobookApp(
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isFoldableUnfolded = maxWidth >= 600.dp
 
-            // Fix 4: Keep Screen Awake flag applied ONLY while eBook Reader or Car Mode is open
             val isEbookReaderVisible = (viewModel.isEbookReaderFullScreen && activeEbook != null) ||
                 (isFoldableUnfolded && !viewModel.isPlayerFullScreen && !viewModel.isCarModeActive && viewModel.shelfMode == "EBOOK" && activeEbook != null)
             val shouldKeepScreenOn = viewModel.keepScreenAwake &&
@@ -1087,6 +1126,10 @@ fun FablewoodAudiobookApp(
                     isDarkTheme = isDarkTheme,
                     playerVolume = viewModel.playerVolume,
                     playbackSpeed = viewModel.playbackSpeed,
+                    repeatPointAMs = viewModel.repeatPointAMs,
+                    repeatPointBMs = viewModel.repeatPointBMs,
+                    repeatABEnabled = viewModel.repeatABEnabled,
+                    nextInSeriesBook = nextInSeriesBook,
                     isEmbeddedPane = isEmbedded,
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
                     onBackToBookshelf = {
@@ -1131,6 +1174,28 @@ fun FablewoodAudiobookApp(
                         val maxDur = if (viewModel.duration > 0L) viewModel.duration else Long.MAX_VALUE
                         val newPos = (player.currentPosition + (viewModel.skipIntervalSeconds * 1000L)).coerceAtMost(maxDur)
                         binder.seekAndPersist(player.currentMediaItemIndex, newPos)
+                    },
+                    onSetRepeatA = {
+                        viewModel.setRepeatPointA(player.currentMediaItemIndex, player.currentPosition)
+                        Toast.makeText(context, "Repeat A set", Toast.LENGTH_SHORT).show()
+                    },
+                    onSetRepeatB = {
+                        viewModel.setRepeatPointB(player.currentMediaItemIndex, player.currentPosition)
+                        if (viewModel.repeatABEnabled) {
+                            Toast.makeText(context, "A–B loop active", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "Set A first or pick a later spot in the same track", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onClearRepeatAB = {
+                        viewModel.clearRepeatAB()
+                    },
+                    onPlayNextInSeries = { nextBook ->
+                        viewModel.saveProgressNow(activeBook.id, player.currentMediaItemIndex, player.currentPosition)
+                        viewModel.selectBookMetadata(nextBook, isDifferentBook = true)
+                        val savedTrack = viewModel.repository.getBookTrackIndex(nextBook.id)
+                        val savedPos = viewModel.repository.getBookPosition(nextBook.id)
+                        binder.playBook(nextBook, savedTrack, savedPos, true)
                     },
                     onToggleSilenceTrim = { viewModel.setSilenceTrim(!viewModel.silenceTrimEnabled) },
                     onOpenSleepMenu = { showSleepMenu = true },
@@ -1610,6 +1675,7 @@ fun FablewoodAudiobookApp(
                     ) {
                         for (item in viewModel.discoveryBooks) {
                             val isFreeEpub = item.epubDownloadUrl.isNotBlank()
+                            val hasDirectAudio = item.audioDownloadUrl.isNotBlank()
                             val isDownloadingThis = viewModel.downloadingBookId == item.id
                             val isAudioResult = item.formatLabel.contains("Audio", ignoreCase = true) && !isFreeEpub
 
@@ -1708,6 +1774,26 @@ fun FablewoodAudiobookApp(
                                                     Text("Download Free EPUB", fontSize = 12.sp, maxLines = 1)
                                                 }
                                             }
+                                        } else if (hasDirectAudio) {
+                                            Button(
+                                                onClick = {
+                                                    viewModel.downloadLibrivoxAudiobook(item) { book ->
+                                                        if (book != null) {
+                                                            showDiscoveryDialog = false
+                                                            Toast.makeText(context, "Added '${book.title}' to Audiobooks!", Toast.LENGTH_SHORT).show()
+                                                        } else {
+                                                            Toast.makeText(context, "Direct audio download unavailable; opening LibriVox.", Toast.LENGTH_SHORT).show()
+                                                            if (item.directStoreUrl.isNotBlank()) openExternalUrl(item.directStoreUrl)
+                                                        }
+                                                    }
+                                                },
+                                                enabled = viewModel.downloadingBookId == null,
+                                                modifier = Modifier.weight(1.3f)
+                                            ) {
+                                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(if (isDownloadingThis) "Saving..." else "Save LibriVox", fontSize = 12.sp, maxLines = 1)
+                                            }
                                         } else {
                                             OutlinedButton(
                                                 onClick = {
@@ -1743,6 +1829,7 @@ fun FablewoodAudiobookApp(
     if (selectedDiscoveryBookForDetail != null) {
         val book = selectedDiscoveryBookForDetail!!
         val isFreeEpub = book.epubDownloadUrl.isNotBlank()
+        val hasDirectAudio = book.audioDownloadUrl.isNotBlank()
         val isDownloadingThis = viewModel.downloadingBookId == book.id
         val isAudioDetail = book.formatLabel.contains("Audio", ignoreCase = true) && !isFreeEpub
         val partnerLinks = remember(book.title, book.author) {
@@ -1839,6 +1926,39 @@ fun FablewoodAudiobookApp(
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                } else if (hasDirectAudio) {
+                    Button(
+                        onClick = {
+                            viewModel.downloadLibrivoxAudiobook(book) { audioBook ->
+                                if (audioBook != null) {
+                                    selectedDiscoveryBookForDetail = null
+                                    showDiscoveryDialog = false
+                                    Toast.makeText(context, "Added '${audioBook.title}' to Audiobooks!", Toast.LENGTH_SHORT).show()
+                                } else if (book.directStoreUrl.isNotBlank()) {
+                                    openExternalUrl(book.directStoreUrl)
+                                }
+                            }
+                        },
+                        enabled = viewModel.downloadingBookId == null,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (isDownloadingThis) "Downloading Audio..." else "Download LibriVox Audio", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                } else if (book.directStoreUrl.contains("librivox", ignoreCase = true)) {
+                    OutlinedButton(
+                        onClick = { openExternalUrl(book.directStoreUrl) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Icon(Icons.Default.OpenInNew, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Open LibriVox Page", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(10.dp))
                 }
 
                 Row(
@@ -1929,7 +2049,7 @@ fun FablewoodAudiobookApp(
                         openStoreSelectorForBook(title, author)
                     }
                 ) {
-                    Text("View All 9 Store & Library Options →", fontWeight = FontWeight.Bold)
+                    Text("View All 9 Store & Library Options ->", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -2401,6 +2521,15 @@ fun FablewoodAudiobookApp(
                         )
                     }
 
+                    OutlinedButton(
+                        onClick = { openSystemEqualizer() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Equalizer, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("System Equalizer")
+                    }
+
                     HorizontalDivider()
 
                     Column {
@@ -2472,7 +2601,6 @@ fun FablewoodAudiobookApp(
                         )
                     }
 
-                    // Fix 4: Keep Screen Awake Setting (Default ON)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -2580,7 +2708,6 @@ fun FablewoodAudiobookApp(
 
                     HorizontalDivider()
 
-                    // Fix 12: Export & Import Library Backup (.zip)
                     Text(
                         text = "Backup & Restore",
                         fontWeight = FontWeight.Bold,
@@ -2611,6 +2738,13 @@ fun FablewoodAudiobookApp(
                         Spacer(Modifier.width(8.dp))
                         Text("Import Library Backup (.zip)")
                     }
+
+                    // Item 8: One sentence on DRM vs supported formats
+                    Text(
+                        text = "Audible AAX and Kindle KFX cannot be played because of DRM, whereas Libro.fm M4B, MP3, EPUB, PDF, and CBZ can.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             },
             confirmButton = { TextButton(onClick = { showSettingsDialog = false }) { Text(stringResource(R.string.close)) } }

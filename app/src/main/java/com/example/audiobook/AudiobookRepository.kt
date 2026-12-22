@@ -124,6 +124,7 @@ data class DiscoveryBook(
     val coverBitmap: Bitmap?,
     val directStoreUrl: String = "",
     val epubDownloadUrl: String = "",
+    val audioDownloadUrl: String = "",
     val pageOrDownloadInfo: String = ""
 )
 
@@ -250,7 +251,6 @@ object AffiliateConfig {
     }
 }
 
-// Fix 7: Separate formats Fablewood can actually decode from unsupported proprietary formats
 val ACTUALLY_READABLE_EBOOK_EXTENSIONS = setOf(
     "epub", "pdf", "cbz", "cbt", "cbc",
     "mobi", "azw", "azw3", "prc", "azw4", "pdb",
@@ -537,7 +537,7 @@ class AudiobookRepository(context: Context) {
         const val MIN_AUDIOBOOK_DURATION_MS = 5 * 60 * 1000L
         const val MIN_PDF_BOOK_PAGES_AUTO_SCAN = 25
         const val MIN_TEXT_BOOK_BYTES_AUTO_SCAN = 100 * 1024L
-        const val MAX_SAFE_BYTE_READ = 12 * 1024 * 1024 // Fix 8: Capped at 12 MB well under heap limit
+        const val MAX_SAFE_BYTE_READ = 12 * 1024 * 1024
 
         private val SUPPORTED_EXTENSIONS = setOf(
             "mp3", "m4a", "m4b", "m4p", "mp4", "aac", "ogg", "opus", "flac", "wav"
@@ -566,6 +566,106 @@ class AudiobookRepository(context: Context) {
         ensureStoreLoaded()
     }
 
+    fun findNextBookInSeries(current: Audiobook, library: List<Audiobook>): Audiobook? {
+        val currentSeries = deriveSeriesKey(current)
+        if (currentSeries.isBlank()) return null
+
+        val seriesBooks = library.filter { deriveSeriesKey(it) == currentSeries }
+        if (seriesBooks.size < 2) return null
+
+        val ordered = seriesBooks.sortedWith { a, b ->
+            val numA = extractSeriesOrderNumber(a.title)
+            val numB = extractSeriesOrderNumber(b.title)
+            when {
+                numA != null && numB != null && numA != numB -> numA.compareTo(numB)
+                numA != null && numB == null -> -1
+                numA == null && numB != null -> 1
+                else -> compareNatural(a.title, b.title)
+            }
+        }
+        val idx = ordered.indexOfFirst { it.id == current.id }
+        return if (idx in 0 until ordered.lastIndex) ordered[idx + 1] else null
+    }
+
+    private fun deriveSeriesKey(book: Audiobook): String {
+        if (book.series.isNotBlank()) return book.series.trim().lowercase(Locale.ROOT)
+        val prefix = book.title.substringBefore(':', "").trim()
+        return if (prefix.length in 3..42 && prefix != book.title.trim()) {
+            prefix.lowercase(Locale.ROOT)
+        } else ""
+    }
+
+    private fun extractSeriesOrderNumber(title: String): Int? {
+        val match = Regex("(?i)(?:book|vol\\.?|volume|part|#|no\\.?)\\s*(\\d+)").find(title)
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    suspend fun downloadLibrivoxAudiobook(book: DiscoveryBook): Audiobook? = withContext(Dispatchers.IO) {
+        val rawUrl = book.audioDownloadUrl.trim()
+        val lowerUrl = rawUrl.lowercase(Locale.ROOT)
+        if (rawUrl.isEmpty() || (!lowerUrl.endsWith(".mp3") && !lowerUrl.endsWith(".m4b"))) {
+            return@withContext null
+        }
+
+        try {
+            val destDir = File(appContext.filesDir, "downloaded_audiobooks")
+            if (!destDir.exists()) destDir.mkdirs()
+
+            val ext = if (lowerUrl.endsWith(".m4b")) "m4b" else "mp3"
+            val safeTitle = book.title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(48).ifBlank { "LibriVox_Book" }
+            val destFile = File(destDir, "$safeTitle.$ext")
+
+            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12000
+                readTimeout = 20000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "FablewoodAudiobooks/1.7")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@withContext null
+                val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
+                if (contentType.contains("text/html")) return@withContext null
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            output.write(buf, 0, r)
+                        }
+                        output.fd.sync()
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            if (!destFile.exists() || destFile.length() < 4096L) return@withContext null
+
+            val fileUri = Uri.fromFile(destFile)
+            val newBook = Audiobook(
+                id = fileUri.toString(),
+                title = book.title,
+                author = book.author,
+                series = "",
+                tracks = listOf(AudioTrack(name = book.title, uri = fileUri, isM4b = ext == "m4b"))
+            )
+
+            if (book.coverBitmap != null) {
+                saveBitmapToCache(newBook.id, book.coverBitmap)
+                CoverMemoryCache.cache.put(newBook.id, book.coverBitmap)
+            }
+
+            val updated = listOf(newBook) + loadBooksCache().filterNot { it.id == newBook.id }
+            saveBooksCache(updated)
+            newBook
+        } catch (t: Throwable) {
+            Log.e(TAG, "LibriVox direct download failed for $rawUrl", t)
+            null
+        }
+    }
+
     private fun ensureStoreLoaded(): JSONObject {
         synchronized(stateLock) {
             memoryStore?.let { return it }
@@ -582,7 +682,6 @@ class AudiobookRepository(context: Context) {
                 migrated
             }
 
-            // Fix 13: Migrate old ebook_highlights_v1 SharedPreferences key into library.json once
             if (prefs.contains("ebook_highlights_v1")) {
                 try {
                     val rawHl = prefs.getString("ebook_highlights_v1", "[]") ?: "[]"
@@ -724,7 +823,6 @@ class AudiobookRepository(context: Context) {
     fun loadPlaybackPitch(): Float = prefs.getFloat("playback_pitch", 1.0f).coerceIn(0.75f, 1.25f)
     fun savePlaybackPitch(pitch: Float) = prefs.edit().putFloat("playback_pitch", pitch.coerceIn(0.75f, 1.25f)).apply()
 
-    // Fix 13: Highlights stored inside library.json
     fun loadHighlightsJsonArray(): JSONArray = synchronized(stateLock) {
         val store = ensureStoreLoaded()
         val arr = store.optJSONArray("highlights") ?: JSONArray()
@@ -739,7 +837,6 @@ class AudiobookRepository(context: Context) {
         scheduleStoreFlush(immediate = true)
     }
 
-    // Fix 12: Export & Import full Library Backup (.zip containing library.json, highlights, readingStats & covers/)
     private fun syncReadingStatsIntoStoreLocked(store: JSONObject) {
         val statsObj = JSONObject().apply {
             put("stats_last_read_day", prefs.getString("stats_last_read_day", "") ?: "")
@@ -856,7 +953,6 @@ class AudiobookRepository(context: Context) {
                 parsedStore.has("highlights")
             if (!isValidBackup) return@withContext false
 
-            // Validation succeeded — apply atomically without wiping first
             synchronized(stateLock) {
                 memoryStore = parsedStore
                 writeStoreSync(parsedStore)
@@ -1066,7 +1162,6 @@ class AudiobookRepository(context: Context) {
         scheduleStoreFlush(immediate = false)
     }
 
-    // Fix 3: Persist both chapterIndex and charOffset inside library.json (and sync with SharedPreferences)
     fun saveEbookProgress(
         ebookId: String,
         chapterIndex: Int,
@@ -1148,7 +1243,6 @@ class AudiobookRepository(context: Context) {
         store.optJSONObject("progress")?.optJSONObject(bookId)?.optLong("lastPlayedMs", 0L) ?: 0L
     }
 
-    // Fix 1: Never overwrite total_listen_ms with an older, smaller value
     fun saveBookProgress(
         bookId: String,
         trackIndex: Int,
@@ -1413,7 +1507,6 @@ class AudiobookRepository(context: Context) {
         }
     }
 
-    // Fix 8: Bounded byte read capped well under the process heap limit with gentle failure
     private fun readUriBytesBounded(uri: Uri, maxBytes: Int = MAX_SAFE_BYTE_READ): ByteArray? {
         val safeCap = maxBytes.coerceIn(64 * 1024, MAX_SAFE_BYTE_READ)
         val knownSize = getUriFileSize(uri)
@@ -1454,7 +1547,6 @@ class AudiobookRepository(context: Context) {
         }
     }
 
-    // Fix 7: Never auto-scan unsupported formats
     private fun qualifiesForAutoEbookScan(
         uri: Uri,
         fileName: String,
@@ -1755,7 +1847,6 @@ class AudiobookRepository(context: Context) {
         merged
     }
 
-    // Fix 8: Only attempt PDF text reflow on compact PDFs (<= 8 MB); larger PDFs stream directly via PdfRenderer
     private fun extractReflowableTextFromPdf(uri: Uri, bookTitle: String): List<EbookChapter> {
         try {
             val sizeBytes = getUriFileSize(uri)
@@ -3318,7 +3409,6 @@ class AudiobookRepository(context: Context) {
         val fmt = ebook.format.uppercase(Locale.ROOT)
         val extLower = fmt.lowercase(Locale.ROOT)
 
-        // Fix 7: If user manually imports an unsupported format, show one honest message immediately
         if (extLower in UNSUPPORTED_EBOOK_EXTENSIONS) {
             return@withContext listOf(
                 EbookChapter(
@@ -4034,7 +4124,6 @@ class AudiobookRepository(context: Context) {
             trimmed.startsWith("Part", ignoreCase = true)
     }
 
-    // Fix 9: Compute a cache stamp from track count + first track size and lastModified
     private fun computeBookSourceStamp(book: Audiobook): String {
         val firstUri = book.tracks.firstOrNull()?.uri ?: return "empty"
         var size = -1L
@@ -4123,7 +4212,6 @@ class AudiobookRepository(context: Context) {
         scheduleStoreFlush(immediate = false)
     }
 
-    // Fix 9: Return cached M4B/Audiobook chapters from disk when stamp matches
     suspend fun getBookChapters(book: Audiobook): List<Chapter> = withContext(Dispatchers.IO) {
         val stamp = computeBookSourceStamp(book)
         val cachedChapters = loadCachedChapters(book.id, stamp)
@@ -4717,6 +4805,68 @@ class AudiobookRepository(context: Context) {
             return@withContext resultsList
         }
 
+        // Item 7: LibriVox free-audiobook search (only accepts direct .mp3 or .m4b URLs)
+        try {
+            val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
+            val lvUrl = URL("https://librivox.org/api/feed/audiobooks/?format=json&title=$encoded")
+            val jsonText = readHttpText(lvUrl)
+            if (jsonText != null) {
+                val booksObj = JSONObject(jsonText).optJSONObject("books")
+                if (booksObj != null) {
+                    val keys = booksObj.keys()
+                    var addedLv = 0
+                    while (keys.hasNext() && addedLv < 4 && resultsList.size < 14) {
+                        val k = keys.next()
+                        val bObj = booksObj.optJSONObject(k) ?: continue
+                        val lvTitle = bObj.optString("title", "").trim()
+                        if (lvTitle.isBlank()) continue
+                        val authorsArr = bObj.optJSONArray("authors")
+                        val firstAuth = authorsArr?.optJSONObject(0)
+                        val lvAuthor = listOfNotNull(
+                            firstAuth?.optString("first_name", "")?.trim(),
+                            firstAuth?.optString("last_name", "")?.trim()
+                        ).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "LibriVox Narrators" }
+
+                        val dedupKey = "${lvTitle.lowercase(Locale.ROOT)}|${lvAuthor.lowercase(Locale.ROOT)}"
+                        if (!seenKeys.add(dedupKey)) continue
+
+                        val candidateAudioUrl = listOf(
+                            bObj.optString("url_librivox", ""),
+                            bObj.optString("url_zip_file", "")
+                        ).firstOrNull { u ->
+                            val l = u.lowercase(Locale.ROOT)
+                            l.endsWith(".mp3") || l.endsWith(".m4b")
+                        } ?: ""
+
+                        val desc = HtmlCompat.fromHtml(
+                            bObj.optString("description", "Public-domain LibriVox audiobook."),
+                            HtmlCompat.FROM_HTML_MODE_LEGACY
+                        ).toString().trim()
+                        val totalTime = bObj.optString("totaltime", "").trim()
+                        val pageUrl = bObj.optString("url_librivox", "https://librivox.org")
+
+                        resultsList.add(
+                            DiscoveryBook(
+                                id = "librivox_${bObj.optString("id", k)}",
+                                title = lvTitle,
+                                author = lvAuthor,
+                                description = desc,
+                                formatLabel = if (candidateAudioUrl.isNotBlank()) "LibriVox Audio" else "LibriVox Link",
+                                coverBitmap = null,
+                                directStoreUrl = pageUrl,
+                                epubDownloadUrl = "",
+                                audioDownloadUrl = candidateAudioUrl,
+                                pageOrDownloadInfo = if (totalTime.isNotBlank()) "LibriVox • $totalTime" else "LibriVox Free Audio"
+                            )
+                        )
+                        addedLv++
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "LibriVox discovery search failed for '$cleanQuery'", t)
+        }
+
         try {
             val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
             val itunesUrl = URL("https://itunes.apple.com/search?term=$encoded&media=audiobook&entity=audiobook&limit=6")
@@ -4725,7 +4875,7 @@ class AudiobookRepository(context: Context) {
                 val results = JSONObject(jsonText).optJSONArray("results")
                 if (results != null) {
                     for (i in 0 until results.length()) {
-                        if (resultsList.size >= 12) break
+                        if (resultsList.size >= 14) break
                         val item = results.getJSONObject(i)
                         val title = item.optString("collectionName", "").trim()
                         val author = item.optString("artistName", "Unknown Author").trim()
@@ -4750,6 +4900,7 @@ class AudiobookRepository(context: Context) {
                                 coverBitmap = bmp,
                                 directStoreUrl = item.optString("collectionViewUrl", ""),
                                 epubDownloadUrl = "",
+                                audioDownloadUrl = "",
                                 pageOrDownloadInfo = "$genre • Unabridged Audio"
                             )
                         )
@@ -4760,7 +4911,7 @@ class AudiobookRepository(context: Context) {
             Log.w(TAG, "Discovery audiobook search failed for '$cleanQuery'", t)
         }
 
-        if (resultsList.size < 12) {
+        if (resultsList.size < 14) {
             try {
                 val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
                 val gbooksUrl = URL("https://www.googleapis.com/books/v1/volumes?q=$encoded&maxResults=6")
@@ -4769,7 +4920,7 @@ class AudiobookRepository(context: Context) {
                     val items = JSONObject(jsonText).optJSONArray("items")
                     if (items != null) {
                         for (i in 0 until items.length()) {
-                            if (resultsList.size >= 12) break
+                            if (resultsList.size >= 14) break
                             val itemObj = items.getJSONObject(i)
                             val volInfo = itemObj.optJSONObject("volumeInfo") ?: continue
                             val title = volInfo.optString("title", "").trim()
@@ -4800,6 +4951,7 @@ class AudiobookRepository(context: Context) {
                                     coverBitmap = bmp,
                                     directStoreUrl = volInfo.optString("infoLink", ""),
                                     epubDownloadUrl = "",
+                                    audioDownloadUrl = "",
                                     pageOrDownloadInfo = pageInfo
                                 )
                             )
