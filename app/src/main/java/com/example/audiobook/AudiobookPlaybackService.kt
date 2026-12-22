@@ -1,7 +1,6 @@
 package com.example.audiobook
 
 import android.app.PendingIntent
-import android.content.Context
 import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Bundle
@@ -107,6 +106,10 @@ class AudiobookPlaybackService : MediaSessionService() {
         private val _totalListenMsFlow = MutableStateFlow(0L)
         val totalListenMsFlow: StateFlow<Long> = _totalListenMsFlow.asStateFlow()
 
+        // Item 3: Expose the player's live audioSessionId for the Android system Equalizer
+        private val _audioSessionIdFlow = MutableStateFlow(C.AUDIO_SESSION_ID_UNSET)
+        val audioSessionIdFlow: StateFlow<Int> = _audioSessionIdFlow.asStateFlow()
+
         fun syncInitialTotalListenMs(storedMs: Long) {
             if (storedMs > _totalListenMsFlow.value) {
                 _totalListenMsFlow.value = storedMs
@@ -164,14 +167,19 @@ class AudiobookPlaybackService : MediaSessionService() {
             .build()
 
         player.skipSilenceEnabled = prefs.getBoolean("silence_trim", false)
+        _audioSessionIdFlow.value = player.audioSessionId
 
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                _audioSessionIdFlow.value = audioSessionId
                 setupLoudnessEnhancer(audioSessionId, prefs.getBoolean("volume_boost", false))
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
+                    if (player.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
+                        _audioSessionIdFlow.value = player.audioSessionId
+                    }
                     lastPlayWallClockRealtimeMs = SystemClock.elapsedRealtime()
                     ensureChaptersLoadedForCurrentBook()
                     if (_sleepTimerActiveFlow.value && !_sleepEndAtChapterFlow.value && _sleepTimeRemainingMsFlow.value > 0L) {
@@ -454,7 +462,6 @@ class AudiobookPlaybackService : MediaSessionService() {
                 val dur = player.duration.coerceAtLeast(0L)
                 val currChapIdx = getCurrentChapterIndex(activeBookChapters, pos, trackIdx)
 
-                // Check End-of-Chapter Sleep Timer in Service (works with screen off & Activity gone)
                 if (_sleepTimerActiveFlow.value && _sleepEndAtChapterFlow.value) {
                     val currChap = getCurrentChapter(activeBookChapters, pos, trackIdx)
                     val chapEndMs = if (currChap != null && currChap.durationMs > 0L) {
@@ -471,7 +478,6 @@ class AudiobookPlaybackService : MediaSessionService() {
                     }
                 }
 
-                // Save immediately on chapter boundary, or every 5 seconds while playing
                 if (currChapIdx != previousChapterIdx) {
                     previousChapterIdx = currChapIdx
                     secondsSinceSave = 0
@@ -481,7 +487,6 @@ class AudiobookPlaybackService : MediaSessionService() {
                     persistCurrentProgress(immediate = true)
                 }
 
-                // Mark book completed if within 2 seconds of final track end
                 if (!player.hasNextMediaItem() && dur > 0L && pos >= dur - 2000L) {
                     val bookId = resolveActiveBookId()
                     if (bookId.isNotEmpty()) {
@@ -553,6 +558,10 @@ class AudiobookPlaybackService : MediaSessionService() {
             totalListenMs = totalListen,
             immediate = immediate
         )
+        FablewoodWidgetProvider.updateAllWidgets(
+            context = applicationContext,
+            isPlayingOverride = player.isPlaying
+        )
     }
 
     private fun setupLoudnessEnhancer(audioSessionId: Int, enabled: Boolean) {
@@ -561,7 +570,7 @@ class AudiobookPlaybackService : MediaSessionService() {
             loudnessEnhancer = null
             if (enabled && audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
                 loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
-                    setTargetGain(900) // +9 dB
+                    setTargetGain(900)
                     setEnabled(true)
                 }
             }
