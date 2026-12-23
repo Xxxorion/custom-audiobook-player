@@ -1,6 +1,6 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -20,6 +20,15 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -30,6 +39,7 @@ android {
         }
         debug {
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("debugConfig")
         }
     }
 
@@ -38,26 +48,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
-    }
-
-    composeOptions {
-        kotlinCompilerExtensionVersion = when (org.jetbrains.kotlin.config.KotlinCompilerVersion.VERSION) {
-            "1.9.0" -> "1.5.1"
-            "1.9.10" -> "1.5.3"
-            "1.9.20" -> "1.5.4"
-            "1.9.21" -> "1.5.7"
-            "1.9.22" -> "1.5.8"
-            "1.9.23" -> "1.5.11"
-            "1.9.24" -> "1.5.14"
-            "1.9.25" -> "1.5.15"
-            else -> "1.5.8"
-        }
     }
 
     lint {

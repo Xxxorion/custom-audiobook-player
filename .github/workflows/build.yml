@@ -20,16 +20,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
 
-      - name: Setup Gradle 8.7
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '9.3.1'
 
       - name: Lock in Permanent Android Signing Key
         run: |
@@ -52,6 +52,7 @@ jobs:
             git push || true
           fi
           cp app/fablewood-debug.keystore ~/.android/debug.keystore
+          cp app/fablewood-debug.keystore debug.keystore
 
       - name: Build Debug APK
         run: |

@@ -2124,156 +2124,6 @@ private fun renderDualSpreadBookPageToBitmap(
     return RenderedBookPage(bitmap = combinedBmp, hotspots = combinedHotspots, paragraphs = combinedParagraphs)
 }
 
-private fun draw3DCurledPageMesh(
-    nativeCanvas: AndroidCanvas,
-    pageBitmap: Bitmap,
-    width: Float,
-    height: Float,
-    curlProgress: Float,
-    touchYNorm: Float,
-    bgColorArgb: Int
-) {
-    val p = curlProgress.coerceIn(0f, 1f)
-    if (p <= 0.002f) {
-        nativeCanvas.drawBitmap(pageBitmap, 0f, 0f, null)
-        return
-    }
-
-    val meshW = 28
-    val meshH = 22
-    val vertCount = (meshW + 1) * (meshH + 1)
-    val frontVerts = FloatArray(vertCount * 2)
-    val frontColors = IntArray(vertCount)
-    val backVerts = FloatArray(vertCount * 2)
-    val backColors = IntArray(vertCount)
-
-    val radius = (width * (0.14f + 0.10f * sin(p * PI).toFloat())).coerceAtLeast(32f)
-    val baseFoldX = width * (1f - p * 1.08f)
-    val tiltFactor = (touchYNorm - 0.5f) * 0.28f * sin(p * PI).toFloat()
-
-    var maxTurnedX = baseFoldX
-    var minSpineX = baseFoldX
-
-    var idx = 0
-    for (iy in 0..meshH) {
-        val yn = iy.toFloat() / meshH.toFloat()
-        val y0 = yn * height
-        val archBow = sin(yn * PI).toFloat() * (width * 0.045f * sin(p * PI).toFloat())
-        val localFoldX = baseFoldX + ((yn - 0.5f) * width * tiltFactor) - archBow
-        if (localFoldX < minSpineX) minSpineX = localFoldX
-
-        for (ix in 0..meshW) {
-            val xn = ix.toFloat() / meshW.toFloat()
-            val x0 = xn * width
-
-            if (x0 <= localFoldX) {
-                frontVerts[idx * 2] = x0
-                frontVerts[idx * 2 + 1] = y0
-                frontColors[idx] = 0xFFFFFFFF.toInt()
-
-                backVerts[idx * 2] = localFoldX
-                backVerts[idx * 2 + 1] = y0
-                backColors[idx] = 0x00FFFFFF
-            } else {
-                val dist = x0 - localFoldX
-                val theta = dist / radius
-
-                val frontTheta = theta.coerceAtMost((PI * 0.5).toFloat())
-                val fx = localFoldX + radius * sin(frontTheta)
-                val fz = radius * (1f - cos(frontTheta))
-                val perspectiveScale = 1f + (fz / (width * 1.45f)) * 0.26f
-                val anchorY = height * touchYNorm.coerceIn(0.2f, 0.8f)
-                val fy = anchorY + (y0 - anchorY) / perspectiveScale - (fz * 0.11f * (yn - 0.5f))
-
-                frontVerts[idx * 2] = fx
-                frontVerts[idx * 2 + 1] = fy
-
-                val shade = (1f - 0.34f * sin(frontTheta)).coerceIn(0.55f, 1f)
-                val channel = (shade * 255).toInt().coerceIn(0, 255)
-                frontColors[idx] = (0xFF shl 24) or (channel shl 16) or (channel shl 8) or channel
-
-                if (theta > (PI * 0.5).toFloat()) {
-                    val backTheta = theta.coerceAtMost(PI.toFloat() * 1.12f)
-                    val bx = localFoldX + radius * sin(backTheta)
-                    val bz = radius * (1f - cos(backTheta))
-                    val bScale = 1f + (bz / (width * 1.25f)) * 0.34f
-                    val by = anchorY + (y0 - anchorY) / bScale - (bz * 0.14f * (yn - 0.5f))
-
-                    backVerts[idx * 2] = bx
-                    backVerts[idx * 2 + 1] = by
-                    if (bx + radius > maxTurnedX) maxTurnedX = bx + radius
-
-                    val backLight = (0.72f + 0.28f * sin(backTheta - (PI * 0.5).toFloat())).coerceIn(0.55f, 1f)
-                    val bChan = (backLight * 255).toInt().coerceIn(0, 255)
-                    backColors[idx] = (0xFF shl 24) or (bChan shl 16) or (bChan shl 8) or bChan
-                } else {
-                    val edgeX = localFoldX + radius
-                    val edgeZ = radius
-                    val eScale = 1f + (edgeZ / (width * 1.45f)) * 0.26f
-                    val edgeY = anchorY + (y0 - anchorY) / eScale - (edgeZ * 0.11f * (yn - 0.5f))
-                    backVerts[idx * 2] = edgeX
-                    backVerts[idx * 2 + 1] = edgeY
-                    backColors[idx] = 0x00FFFFFF
-                }
-            }
-            idx++
-        }
-    }
-
-    val shadowLeft = (minSpineX - 12f).coerceAtLeast(0f)
-    val shadowRight = (maxTurnedX + radius * 1.45f).coerceAtMost(width)
-    if (shadowRight > shadowLeft + 4f) {
-        val shadowPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                shadowLeft,
-                0f,
-                shadowRight,
-                0f,
-                intArrayOf(
-                    0x00000000,
-                    0x88000000.toInt(),
-                    0x44000000,
-                    0x00000000
-                ),
-                floatArrayOf(0f, 0.22f, 0.65f, 1f),
-                Shader.TileMode.CLAMP
-            )
-        }
-        nativeCanvas.drawRect(shadowLeft, 0f, shadowRight, height, shadowPaint)
-    }
-
-    nativeCanvas.drawBitmapMesh(pageBitmap, meshW, meshH, frontVerts, 0, frontColors, 0, null)
-
-    val backPaperPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = bgColorArgb
-        alpha = 235
-    }
-    val flapOutline = AndroidPath()
-    var hasFlap = false
-    for (iy in 0..meshH) {
-        val rowStart = iy * (meshW + 1)
-        val xEdge = frontVerts[(rowStart + meshW) * 2]
-        val yEdge = frontVerts[(rowStart + meshW) * 2 + 1]
-        if (iy == 0) flapOutline.moveTo(xEdge, yEdge) else flapOutline.lineTo(xEdge, yEdge)
-    }
-    for (iy in meshH downTo 0) {
-        val rowStart = iy * (meshW + 1)
-        val bx = backVerts[(rowStart + meshW) * 2]
-        val by = backVerts[(rowStart + meshW) * 2 + 1]
-        if (abs(bx - frontVerts[(rowStart + meshW) * 2]) > 2f) hasFlap = true
-        flapOutline.lineTo(bx, by)
-    }
-    flapOutline.close()
-
-    if (hasFlap) {
-        nativeCanvas.drawPath(flapOutline, backPaperPaint)
-        val bleedPaint = AndroidPaint(AndroidPaint.FILTER_BITMAP_FLAG).apply {
-            alpha = 95
-        }
-        nativeCanvas.drawBitmapMesh(pageBitmap, meshW, meshH, backVerts, 0, backColors, 0, bleedPaint)
-    }
-}
-
 @Composable
 fun ShelfModeTogglePill(
     shelfMode: String,
@@ -3404,8 +3254,14 @@ fun EpubReaderScreen(
     var prevPageBitmap by remember(ebook.id, currentChapterIndex, readerTheme) { mutableStateOf<Bitmap?>(null) }
     var isRenderingVisualPage by remember(ebook.id, currentChapterIndex) { mutableStateOf(false) }
 
-    val curlAnim = remember { Animatable(0f) }
-    var touchYNorm by remember { mutableFloatStateOf(0.55f) }
+    val curlBuffers = remember { CurlMeshBuffers() }
+    var curlDirection by remember { mutableIntStateOf(0) } // 0 = idle, 1 = forward, -1 = backward
+    var isCurlDragging by remember { mutableStateOf(false) }
+    var curlAnchorYNorm by remember { mutableFloatStateOf(0.68f) }
+    var liveTipXNorm by remember { mutableFloatStateOf(1f) }
+    var liveTipYNorm by remember { mutableFloatStateOf(0.68f) }
+    val curlTipXAnim = remember { Animatable(1f) }
+    val curlTipYAnim = remember { Animatable(0.68f) }
 
     fun saveHighlightForPassage(passage: String, colorHex: String, noteText: String = "") {
         val clean = passage.trim()
@@ -3662,30 +3518,62 @@ fun EpubReaderScreen(
                     }
                 }
 
-                fun animatePageTurnForward() {
-                    if (!canGoNext || curlAnim.isRunning) return
+                fun animatePageTurnForward(tapYNorm: Float = 0.68f) {
+                    if (!canGoNext || curlDirection != 0 || curlTipXAnim.isRunning) return
+                    val anchorY = tapYNorm.coerceIn(0.14f, 0.86f)
+                    val arcY = if (anchorY >= 0.5f) {
+                        (anchorY - 0.16f).coerceIn(0.16f, 0.84f)
+                    } else {
+                        (anchorY + 0.16f).coerceIn(0.16f, 0.84f)
+                    }
+                    val endX = if (useDualSpread) 0f else -1.24f
                     coroutineScope.launch {
-                        touchYNorm = 0.62f
-                        curlAnim.snapTo(0.03f)
-                        curlAnim.animateTo(1f, tween(durationMillis = 420, easing = FastOutSlowInEasing))
+                        curlAnchorYNorm = anchorY
+                        isCurlDragging = false
+                        curlTipXAnim.snapTo(0.985f)
+                        curlTipYAnim.snapTo(anchorY)
+                        curlDirection = 1
+                        val yJob = launch {
+                            curlTipYAnim.animateTo(arcY, tween(durationMillis = 200, easing = FastOutSlowInEasing))
+                            curlTipYAnim.animateTo(anchorY, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+                        }
+                        curlTipXAnim.animateTo(endX, tween(durationMillis = 440, easing = FastOutSlowInEasing))
+                        yJob.cancel()
                         commitNextPage()
-                        curlAnim.snapTo(0f)
+                        curlDirection = 0
+                        curlTipXAnim.snapTo(1f)
                     }
                 }
 
-                fun animatePageTurnBackward() {
-                    if (!canGoPrev || curlAnim.isRunning) return
+                fun animatePageTurnBackward(tapYNorm: Float = 0.68f) {
+                    if (!canGoPrev || curlDirection != 0 || curlTipXAnim.isRunning) return
+                    val anchorY = tapYNorm.coerceIn(0.14f, 0.86f)
+                    val arcY = if (anchorY >= 0.5f) {
+                        (anchorY - 0.15f).coerceIn(0.16f, 0.84f)
+                    } else {
+                        (anchorY + 0.15f).coerceIn(0.16f, 0.84f)
+                    }
+                    val startX = if (useDualSpread) 0.01f else -1.16f
                     coroutineScope.launch {
-                        touchYNorm = 0.62f
-                        curlAnim.snapTo(-0.03f)
-                        curlAnim.animateTo(-1f, tween(durationMillis = 420, easing = FastOutSlowInEasing))
+                        curlAnchorYNorm = anchorY
+                        isCurlDragging = false
+                        curlTipXAnim.snapTo(startX)
+                        curlTipYAnim.snapTo(anchorY)
+                        curlDirection = -1
+                        val yJob = launch {
+                            curlTipYAnim.animateTo(arcY, tween(durationMillis = 200, easing = FastOutSlowInEasing))
+                            curlTipYAnim.animateTo(anchorY, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+                        }
+                        curlTipXAnim.animateTo(1f, tween(durationMillis = 440, easing = FastOutSlowInEasing))
+                        yJob.cancel()
                         commitPrevPage()
-                        curlAnim.snapTo(0f)
+                        curlDirection = 0
+                        curlTipXAnim.snapTo(1f)
                     }
                 }
 
                 fun animateJumpToChapter(targetIdx: Int, targetSubPage: Int = 0, recordReturnPill: Boolean = true) {
-                    if (targetIdx !in resolvedChapters.indices || curlAnim.isRunning) return
+                    if (targetIdx !in resolvedChapters.indices || curlDirection != 0 || curlTipXAnim.isRunning) return
                     selectedPassageText = null
                     ttsSentenceIndex = 0
                     if (recordReturnPill && abs(targetIdx - currentChapterIndex) >= 1) {
@@ -3696,13 +3584,30 @@ fun EpubReaderScreen(
                         )
                     }
                     coroutineScope.launch {
-                        touchYNorm = 0.55f
+                        val anchorY = 0.62f
+                        curlAnchorYNorm = anchorY
+                        isCurlDragging = false
+                        curlTipYAnim.snapTo(anchorY)
                         if (targetIdx >= currentChapterIndex) {
-                            curlAnim.snapTo(0.04f)
-                            curlAnim.animateTo(1f, tween(durationMillis = 380, easing = FastOutSlowInEasing))
+                            val endX = if (useDualSpread) 0f else -1.24f
+                            curlTipXAnim.snapTo(0.985f)
+                            curlDirection = 1
+                            val yJob = launch {
+                                curlTipYAnim.animateTo(0.46f, tween(180, easing = FastOutSlowInEasing))
+                                curlTipYAnim.animateTo(anchorY, tween(200, easing = FastOutSlowInEasing))
+                            }
+                            curlTipXAnim.animateTo(endX, tween(durationMillis = 380, easing = FastOutSlowInEasing))
+                            yJob.cancel()
                         } else {
-                            curlAnim.snapTo(-0.04f)
-                            curlAnim.animateTo(-1f, tween(durationMillis = 380, easing = FastOutSlowInEasing))
+                            val startX = if (useDualSpread) 0.01f else -1.16f
+                            curlTipXAnim.snapTo(startX)
+                            curlDirection = -1
+                            val yJob = launch {
+                                curlTipYAnim.animateTo(0.46f, tween(180, easing = FastOutSlowInEasing))
+                                curlTipYAnim.animateTo(anchorY, tween(200, easing = FastOutSlowInEasing))
+                            }
+                            curlTipXAnim.animateTo(1f, tween(durationMillis = 380, easing = FastOutSlowInEasing))
+                            yJob.cancel()
                         }
                         startAtLastSubPage = false
                         pendingReturnSubPage = targetSubPage
@@ -3710,7 +3615,8 @@ fun EpubReaderScreen(
                         activeCharOffset = 0
                         repository.saveEbookCharOffset(ebook.id, 0)
                         onSelectChapter(targetIdx)
-                        curlAnim.snapTo(0f)
+                        curlDirection = 0
+                        curlTipXAnim.snapTo(1f)
                     }
                 }
 
@@ -4029,6 +3935,12 @@ fun EpubReaderScreen(
                         CircularProgressIndicator(color = accentColor)
                     }
                 } else {
+                    val dualBitmaps = rememberDualSpreadCurlBitmaps(
+                        useDualSpread = useDualSpread,
+                        currentBitmap = currentRenderedPage.bitmap,
+                        nextBitmap = nextRenderedPage.bitmap,
+                        prevBitmap = prevRenderedPage.bitmap
+                    )
                     val leftEdgeThresholdPx = with(density) { 42.dp.toPx() }
                     Canvas(
                         modifier = Modifier
@@ -4041,17 +3953,22 @@ fun EpubReaderScreen(
                             ) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
+                                    if (curlTipXAnim.isRunning || (curlDirection != 0 && !isCurlDragging)) {
+                                        return@awaitEachGesture
+                                    }
                                     val downTimeMs = System.currentTimeMillis()
                                     val w = size.width.toFloat().coerceAtLeast(1f)
                                     val h = size.height.toFloat().coerceAtLeast(1f)
                                     val startX = down.position.x
                                     val startY = down.position.y
-                                    touchYNorm = (startY / h).coerceIn(0.1f, 0.9f)
+                                    val startXNorm = (startX / w).coerceIn(0f, 1f)
+                                    val startYNorm = (startY / h).coerceIn(0.06f, 0.94f)
 
                                     var totalDragX = 0f
                                     var totalDragY = 0f
                                     var gestureMode = 0
-                                    var lastDx = 0f
+                                    var emaDx = 0f
+                                    var lastSmoothFingerX = 1f
 
                                     while (true) {
                                         val event = awaitPointerEvent()
@@ -4061,19 +3978,26 @@ fun EpubReaderScreen(
                                         val delta = change.positionChange()
                                         val dx = delta.x
                                         val dy = delta.y
-                                        if (abs(dx) > 0.1f) lastDx = dx
+                                        if (abs(dx) > 0.05f) {
+                                            emaDx = emaDx * 0.62f + dx * 0.38f
+                                        }
                                         totalDragX += dx
                                         totalDragY += dy
-                                        touchYNorm = (change.position.y / h).coerceIn(0.1f, 0.9f)
 
                                         if (gestureMode == 0) {
                                             if (edgeBrightnessEnabled && startX <= leftEdgeThresholdPx && abs(totalDragY) > 12f && abs(totalDragY) > abs(totalDragX) * 1.25f) {
                                                 gestureMode = 2
                                                 isDraggingBrightness = true
-                                            } else if (abs(totalDragX) > 10f && abs(totalDragX) > abs(totalDragY)) {
+                                            } else if (abs(totalDragX) > 8f && abs(totalDragX) > abs(totalDragY) * 0.55f) {
                                                 gestureMode = if (totalDragX < 0f && canGoNext) {
+                                                    curlAnchorYNorm = startYNorm
+                                                    isCurlDragging = true
+                                                    curlDirection = 1
                                                     1
                                                 } else if (totalDragX > 0f && canGoPrev) {
+                                                    curlAnchorYNorm = startYNorm
+                                                    isCurlDragging = true
+                                                    curlDirection = -1
                                                     -1
                                                 } else {
                                                     0
@@ -4089,15 +4013,32 @@ fun EpubReaderScreen(
                                             }
                                             1 -> if (canGoNext) {
                                                 change.consume()
-                                                val fingerProgress = ((w - change.position.x) / (w * 0.92f)).coerceIn(0.01f, 1f)
-                                                val dragProgress = (-totalDragX / (w * 0.85f)).coerceIn(0.01f, 1f)
-                                                val combined = if (startX > w * 0.65f) max(fingerProgress, dragProgress) else dragProgress
-                                                coroutineScope.launch { curlAnim.snapTo(combined) }
+                                                val curXNorm = (change.position.x / w).coerceIn(-0.08f, 1.02f)
+                                                val dragDistNorm = (-totalDragX / w).coerceAtLeast(0f)
+                                                val grabMargin = (1f - startXNorm).coerceAtLeast(0f)
+                                                val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
+                                                val smoothFingerX = (curXNorm + grabMargin * (1f - blend)).coerceIn(0f, 0.998f)
+                                                lastSmoothFingerX = smoothFingerX
+                                                liveTipXNorm = if (useDualSpread) {
+                                                    smoothFingerX.coerceIn(0.004f, 0.996f)
+                                                } else {
+                                                    (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
+                                                }
+                                                liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
                                             }
                                             -1 -> if (canGoPrev) {
                                                 change.consume()
-                                                val dragProgress = (totalDragX / (w * 0.85f)).coerceIn(0.01f, 1f)
-                                                coroutineScope.launch { curlAnim.snapTo(-dragProgress) }
+                                                val curXNorm = (change.position.x / w).coerceIn(0f, 1.05f)
+                                                val dragDistNorm = (totalDragX / w).coerceAtLeast(0f)
+                                                val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
+                                                val smoothFingerX = (curXNorm - startXNorm * (1f - blend)).coerceIn(0.002f, 0.998f)
+                                                lastSmoothFingerX = smoothFingerX
+                                                liveTipXNorm = if (useDualSpread) {
+                                                    smoothFingerX.coerceIn(0.004f, 0.996f)
+                                                } else {
+                                                    (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
+                                                }
+                                                liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
                                             }
                                         }
                                     }
@@ -4119,7 +4060,7 @@ fun EpubReaderScreen(
                                         }
 
                                         if (pressDurationMs >= 360L && tappedPara != null) {
-                                            // Item 4: Single-word long-press dictionary lookup + passage selection
+                                            // Single-word long-press dictionary lookup + passage selection
                                             val fracX = ((startX - tappedPara.rect.left) / (tappedPara.rect.width().coerceAtLeast(1f))).coerceIn(0f, 1f)
                                             val words = tappedPara.text.split(Regex("\\s+")).filter { it.isNotBlank() }
                                             if (words.isNotEmpty()) {
@@ -4139,73 +4080,176 @@ fun EpubReaderScreen(
                                         } else if (selectedPassageText != null) {
                                             selectedPassageText = null
                                         } else if (startX > w * 0.70f && canGoNext) {
-                                            animatePageTurnForward()
+                                            animatePageTurnForward(tapYNorm = startYNorm)
                                         } else if (startX < w * 0.30f && canGoPrev) {
-                                            animatePageTurnBackward()
+                                            animatePageTurnBackward(tapYNorm = startYNorm)
                                         } else if (tappedPara != null) {
                                             selectedPassageText = tappedPara.text
                                         }
-                                    } else {
-                                        val c = curlAnim.value
+                                    } else if (gestureMode == 1 || gestureMode == -1) {
+                                        val releaseX = liveTipXNorm
+                                        val releaseY = liveTipYNorm
+                                        val anchorY = curlAnchorYNorm
+                                        val activeMode = gestureMode
+                                        val finalSmoothX = lastSmoothFingerX
+                                        val finalVelocity = emaDx
                                         coroutineScope.launch {
-                                            if (c > 0f) {
-                                                val shouldComplete = c > 0.22f || lastDx < -6f
-                                                if (shouldComplete && canGoNext) {
-                                                    curlAnim.animateTo(1f, tween(280, easing = FastOutSlowInEasing))
-                                                    commitNextPage()
-                                                    curlAnim.snapTo(0f)
-                                                } else {
-                                                    curlAnim.animateTo(0f, tween(240, easing = FastOutSlowInEasing))
+                                            curlTipXAnim.snapTo(releaseX)
+                                            curlTipYAnim.snapTo(releaseY)
+                                            isCurlDragging = false
+                                            if (activeMode == 1) {
+                                                val progressFrac = 1f - finalSmoothX
+                                                val shouldComplete = canGoNext && when {
+                                                    finalVelocity < -6.5f -> true
+                                                    finalVelocity > 6.5f -> false
+                                                    else -> progressFrac > 0.30f
                                                 }
-                                            } else if (c < 0f) {
-                                                val shouldComplete = abs(c) > 0.22f || lastDx > 6f
-                                                if (shouldComplete && canGoPrev) {
-                                                    curlAnim.animateTo(-1f, tween(280, easing = FastOutSlowInEasing))
-                                                    commitPrevPage()
-                                                    curlAnim.snapTo(0f)
+                                                val targetX = if (shouldComplete) {
+                                                    if (useDualSpread) 0f else -1.24f
                                                 } else {
-                                                    curlAnim.animateTo(0f, tween(240, easing = FastOutSlowInEasing))
+                                                    1f
+                                                }
+                                                val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
+                                                val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
+                                                val yJob = launch {
+                                                    curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
+                                                }
+                                                curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
+                                                yJob.cancel()
+                                                if (shouldComplete) {
+                                                    commitNextPage()
+                                                }
+                                            } else {
+                                                val progressFrac = finalSmoothX
+                                                val shouldComplete = canGoPrev && when {
+                                                    finalVelocity > 6.5f -> true
+                                                    finalVelocity < -6.5f -> false
+                                                    else -> progressFrac > 0.30f
+                                                }
+                                                val targetX = if (shouldComplete) {
+                                                    1f
+                                                } else {
+                                                    if (useDualSpread) 0f else -1.24f
+                                                }
+                                                val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
+                                                val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
+                                                val yJob = launch {
+                                                    curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
+                                                }
+                                                curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
+                                                yJob.cancel()
+                                                if (shouldComplete) {
+                                                    commitPrevPage()
                                                 }
                                             }
+                                            curlDirection = 0
+                                            curlTipXAnim.snapTo(1f)
                                         }
                                     }
                                 }
                             }
                     ) {
-                        val c = curlAnim.value
+                        val dir = curlDirection
+                        val activeTipXNorm = if (isCurlDragging) liveTipXNorm else curlTipXAnim.value
+                        val activeTipYNorm = if (isCurlDragging) liveTipYNorm else curlTipYAnim.value
+                        val activeAnchorYNorm = curlAnchorYNorm
+
                         drawIntoCanvas { composeCanvas ->
                             val native = composeCanvas.nativeCanvas
                             val w = size.width
                             val h = size.height
 
-                            when {
-                                abs(c) < 0.003f -> {
-                                    native.drawBitmap(currentRenderedPage.bitmap, 0f, 0f, null)
+                            when (dir) {
+                                0 -> {
+                                    native.drawBitmap(currentRenderedPage.bitmap, 0f, 0f, curlBuffers.bitmapPaint)
                                 }
-                                c > 0f -> {
-                                    native.drawBitmap(nextRenderedPage.bitmap, 0f, 0f, null)
-                                    draw3DCurledPageMesh(
-                                        nativeCanvas = native,
-                                        pageBitmap = currentRenderedPage.bitmap,
-                                        width = w,
-                                        height = h,
-                                        curlProgress = c,
-                                        touchYNorm = touchYNorm,
-                                        bgColorArgb = bgArgb
-                                    )
+                                1 -> {
+                                    if (useDualSpread && dualBitmaps != null) {
+                                        drawDualSpreadBase(
+                                            nativeCanvas = native,
+                                            leftHalfBmp = dualBitmaps.currLeft,
+                                            rightHalfBmp = dualBitmaps.nextRight,
+                                            totalWidth = w,
+                                            height = h,
+                                            buffers = curlBuffers
+                                        )
+                                        drawAppleBooksPageCurl(
+                                            nativeCanvas = native,
+                                            frontLeafBitmap = dualBitmaps.currRight,
+                                            backLeafBitmap = dualBitmaps.nextLeftFlipped,
+                                            leafOffsetX = w * 0.5f,
+                                            leafWidth = w * 0.5f,
+                                            height = h,
+                                            tipX = activeTipXNorm * w,
+                                            tipY = activeTipYNorm * h,
+                                            anchorY = activeAnchorYNorm * h,
+                                            bgColorArgb = bgArgb,
+                                            isDarkReader = isDarkReader,
+                                            isDualSpread = true,
+                                            buffers = curlBuffers
+                                        )
+                                    } else {
+                                        native.drawBitmap(nextRenderedPage.bitmap, 0f, 0f, curlBuffers.bitmapPaint)
+                                        drawAppleBooksPageCurl(
+                                            nativeCanvas = native,
+                                            frontLeafBitmap = currentRenderedPage.bitmap,
+                                            backLeafBitmap = null,
+                                            leafOffsetX = 0f,
+                                            leafWidth = w,
+                                            height = h,
+                                            tipX = activeTipXNorm * w,
+                                            tipY = activeTipYNorm * h,
+                                            anchorY = activeAnchorYNorm * h,
+                                            bgColorArgb = bgArgb,
+                                            isDarkReader = isDarkReader,
+                                            isDualSpread = false,
+                                            buffers = curlBuffers
+                                        )
+                                    }
                                 }
                                 else -> {
-                                    native.drawBitmap(currentRenderedPage.bitmap, 0f, 0f, null)
-                                    val uncurlProgress = (1f - abs(c)).coerceIn(0.01f, 0.99f)
-                                    draw3DCurledPageMesh(
-                                        nativeCanvas = native,
-                                        pageBitmap = prevRenderedPage.bitmap,
-                                        width = w,
-                                        height = h,
-                                        curlProgress = uncurlProgress,
-                                        touchYNorm = touchYNorm,
-                                        bgColorArgb = bgArgb
-                                    )
+                                    if (useDualSpread && dualBitmaps != null) {
+                                        drawDualSpreadBase(
+                                            nativeCanvas = native,
+                                            leftHalfBmp = dualBitmaps.prevLeft,
+                                            rightHalfBmp = dualBitmaps.currRight,
+                                            totalWidth = w,
+                                            height = h,
+                                            buffers = curlBuffers
+                                        )
+                                        drawAppleBooksPageCurl(
+                                            nativeCanvas = native,
+                                            frontLeafBitmap = dualBitmaps.prevRight,
+                                            backLeafBitmap = dualBitmaps.currLeftFlipped,
+                                            leafOffsetX = w * 0.5f,
+                                            leafWidth = w * 0.5f,
+                                            height = h,
+                                            tipX = activeTipXNorm * w,
+                                            tipY = activeTipYNorm * h,
+                                            anchorY = activeAnchorYNorm * h,
+                                            bgColorArgb = bgArgb,
+                                            isDarkReader = isDarkReader,
+                                            isDualSpread = true,
+                                            buffers = curlBuffers
+                                        )
+                                    } else {
+                                        native.drawBitmap(currentRenderedPage.bitmap, 0f, 0f, curlBuffers.bitmapPaint)
+                                        drawAppleBooksPageCurl(
+                                            nativeCanvas = native,
+                                            frontLeafBitmap = prevRenderedPage.bitmap,
+                                            backLeafBitmap = null,
+                                            leafOffsetX = 0f,
+                                            leafWidth = w,
+                                            height = h,
+                                            tipX = activeTipXNorm * w,
+                                            tipY = activeTipYNorm * h,
+                                            anchorY = activeAnchorYNorm * h,
+                                            bgColorArgb = bgArgb,
+                                            isDarkReader = isDarkReader,
+                                            isDualSpread = false,
+                                            buffers = curlBuffers
+                                        )
+                                    }
                                 }
                             }
                         }
