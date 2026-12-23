@@ -121,6 +121,12 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
 
     var shelfMode by mutableStateOf(repository.getPreferences().getString("shelf_mode", "AUDIO") ?: "AUDIO")
     var smartShelfFilter by mutableStateOf(repository.getPreferences().getString("smart_shelf_filter", "ALL") ?: "ALL")
+    var selectedTagFilter by mutableStateOf<String?>(
+        repository.getPreferences().getString("selected_tag_filter", null)?.trim()?.ifBlank { null }
+    )
+    var customMetaMap by mutableStateOf<Map<String, CustomBookMeta>>(repository.loadAllCustomBookMeta())
+        private set
+    var customMetaRevision by mutableIntStateOf(0)
 
     var ebooks by mutableStateOf<List<Ebook>>(repository.loadEbooksCache())
     var currentEbookId by mutableStateOf(repository.getLastEbookId() ?: "")
@@ -259,7 +265,53 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     }
 
     fun findNextInSeries(book: Audiobook): Audiobook? {
-        return repository.findNextBookInSeries(book, books)
+        return findNextAudiobookInSeries(book, books, customMetaMap)
+    }
+
+    fun getCustomMeta(itemId: String): CustomBookMeta {
+        return customMetaMap[itemId] ?: CustomBookMeta()
+    }
+
+    fun saveCustomMeta(itemId: String, meta: CustomBookMeta) {
+        val updated = repository.saveCustomBookMeta(itemId, meta)
+        customMetaMap = updated
+        // If user deleted the last occurrence of the currently filtered tag, clear the stale tag filter
+        val activeTag = selectedTagFilter
+        if (activeTag != null) {
+            val allTags = collectAllKnownTags(updated)
+            if (allTags.none { it.equals(activeTag, ignoreCase = true) }) {
+                updateSelectedTagFilter(null)
+            }
+        }
+        customMetaRevision++
+    }
+
+    fun clearCustomMeta(itemId: String) {
+        saveCustomMeta(itemId, CustomBookMeta())
+    }
+
+    fun reloadCustomMeta() {
+        customMetaMap = repository.loadAllCustomBookMeta()
+        val activeTag = selectedTagFilter
+        if (activeTag != null) {
+            val allTags = collectAllKnownTags(customMetaMap)
+            if (allTags.none { it.equals(activeTag, ignoreCase = true) }) {
+                updateSelectedTagFilter(null)
+            }
+        }
+        customMetaRevision++
+    }
+
+    fun allKnownSeriesNames(): List<String> {
+        return collectAllKnownSeriesNames(books, ebooks, customMetaMap)
+    }
+
+    fun allKnownTags(): List<String> {
+        return collectAllKnownTags(customMetaMap)
+    }
+
+    fun crossShelfSeriesKeys(): Set<String> {
+        return computeCrossShelfSeriesKeys(books, ebooks, customMetaMap)
     }
 
     fun setKeepScreenAwakeEnabled(enabled: Boolean) {
@@ -279,6 +331,14 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     fun updateSmartShelfFilter(filterKey: String) {
         smartShelfFilter = filterKey
         repository.getPreferences().edit().putString("smart_shelf_filter", filterKey).apply()
+    }
+
+    fun updateSelectedTagFilter(tag: String?) {
+        val clean = tag?.trim()?.ifBlank { null }
+        selectedTagFilter = clean
+        val editor = repository.getPreferences().edit()
+        if (clean == null) editor.remove("selected_tag_filter") else editor.putString("selected_tag_filter", clean)
+        editor.apply()
     }
 
     fun getAudiobookStatus(book: Audiobook): String {

@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -504,7 +505,9 @@ fun FablewoodAudiobookApp(
     var targetCoverItemId by remember { mutableStateOf("") }
     var targetCoverBookTitle by remember { mutableStateOf("") }
     var targetCoverBookAuthor by remember { mutableStateOf("") }
+    var targetCoverDetectedSeries by remember { mutableStateOf("") }
     var showCoverOptionsDialog by remember { mutableStateOf(false) }
+    var showEditSeriesTagsDialog by remember { mutableStateOf(false) }
     var liveCoverSearchQuery by remember { mutableStateOf("") }
     var showAllFilesPermissionPrompt by remember { mutableStateOf(false) }
 
@@ -571,6 +574,7 @@ fun FablewoodAudiobookApp(
                     viewModel.ebooks = viewModel.repository.loadEbooksCache()
                     viewModel.completedBooksCount = viewModel.repository.loadCompletedBookIds().size
                     viewModel.totalListenMs = viewModel.repository.getPreferences().getLong("total_listen_ms", 0L)
+                    viewModel.reloadCustomMeta()
                     viewModel.coverRevision++
                     viewModel.progressRevision++
                     Toast.makeText(context, "Library backup restored!", Toast.LENGTH_SHORT).show()
@@ -790,7 +794,7 @@ fun FablewoodAudiobookApp(
         viewModel.ebooks.find { it.id == viewModel.currentEbookId } ?: viewModel.ebooks.firstOrNull()
     }
 
-    val nextInSeriesBook = remember(activeBook, viewModel.books) {
+    val nextInSeriesBook = remember(activeBook, viewModel.books, viewModel.customMetaRevision) {
         activeBook?.let { viewModel.findNextInSeries(it) }
     }
 
@@ -1317,12 +1321,19 @@ fun FablewoodAudiobookApp(
                             viewModel.searchQuery,
                             viewModel.sortBy,
                             viewModel.currentBookId,
-                            viewModel.progressRevision
+                            viewModel.progressRevision,
+                            viewModel.customMetaRevision
                         ) {
-                            val filtered = viewModel.books.filter {
+                            val filtered = viewModel.books.filter { book ->
                                 if (viewModel.searchQuery.isEmpty()) true
-                                else it.title.contains(viewModel.searchQuery, ignoreCase = true) ||
-                                    it.author.contains(viewModel.searchQuery, ignoreCase = true)
+                                else {
+                                    val meta = viewModel.getCustomMeta(book.id)
+                                    book.title.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        book.author.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        book.series.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        meta.customSeries.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        meta.tags.any { it.contains(viewModel.searchQuery, ignoreCase = true) }
+                                }
                             }
                             val activeId = viewModel.currentBookId.ifEmpty { viewModel.repository.getLastBookId() ?: "" }
                             val baseSorted = when (viewModel.sortBy) {
@@ -1346,12 +1357,18 @@ fun FablewoodAudiobookApp(
                             viewModel.searchQuery,
                             viewModel.sortBy,
                             viewModel.currentEbookId,
-                            viewModel.progressRevision
+                            viewModel.progressRevision,
+                            viewModel.customMetaRevision
                         ) {
-                            val filtered = viewModel.ebooks.filter {
+                            val filtered = viewModel.ebooks.filter { eb ->
                                 if (viewModel.searchQuery.isEmpty()) true
-                                else it.title.contains(viewModel.searchQuery, ignoreCase = true) ||
-                                    it.author.contains(viewModel.searchQuery, ignoreCase = true)
+                                else {
+                                    val meta = viewModel.getCustomMeta(eb.id)
+                                    eb.title.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        eb.author.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        meta.customSeries.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        meta.tags.any { it.contains(viewModel.searchQuery, ignoreCase = true) }
+                                }
                             }
                             val activeEbId = viewModel.currentEbookId.ifEmpty { viewModel.repository.getLastEbookId() ?: "" }
                             val baseSorted = when (viewModel.sortBy) {
@@ -1436,6 +1453,7 @@ fun FablewoodAudiobookApp(
                                         targetCoverItemId = book.id
                                         targetCoverBookTitle = book.title
                                         targetCoverBookAuthor = book.author
+                                        targetCoverDetectedSeries = inferFallbackSeriesName(book.series, book.title)
                                         val initialCleanQuery = cleanAudiobookSearchQuery(book.title, book.author)
                                         liveCoverSearchQuery = initialCleanQuery
                                         showCoverOptionsDialog = true
@@ -1465,6 +1483,7 @@ fun FablewoodAudiobookApp(
                                         targetCoverItemId = ebook.id
                                         targetCoverBookTitle = ebook.title
                                         targetCoverBookAuthor = ebook.author
+                                        targetCoverDetectedSeries = inferFallbackSeriesName("", ebook.title)
                                         val initialCleanQuery = cleanAudiobookSearchQuery(ebook.title, ebook.author)
                                         liveCoverSearchQuery = initialCleanQuery
                                         showCoverOptionsDialog = true
@@ -2252,6 +2271,20 @@ fun FablewoodAudiobookApp(
                         }
                     }
 
+                    FilledTonalButton(
+                        onClick = {
+                            showCoverOptionsDialog = false
+                            showEditSeriesTagsDialog = true
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_series_tags_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Label, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Edit Series & Tags", fontWeight = FontWeight.SemiBold)
+                    }
+
                     OutlinedButton(
                         onClick = {
                             val idToRemove = targetCoverItemId
@@ -2417,6 +2450,36 @@ fun FablewoodAudiobookApp(
                     Text(stringResource(R.string.cancel))
                 }
             }
+        )
+    }
+
+    if (showEditSeriesTagsDialog && targetCoverItemId.isNotEmpty()) {
+        val currentMeta = remember(targetCoverItemId, viewModel.customMetaRevision) {
+            viewModel.getCustomMeta(targetCoverItemId)
+        }
+        val knownSeries = remember(viewModel.books, viewModel.ebooks, viewModel.customMetaRevision) {
+            viewModel.allKnownSeriesNames()
+        }
+        val knownTags = remember(viewModel.customMetaRevision) {
+            viewModel.allKnownTags()
+        }
+        EditSeriesAndTagsDialog(
+            bookTitle = targetCoverBookTitle,
+            detectedSeriesHint = targetCoverDetectedSeries,
+            initialMeta = currentMeta,
+            existingSeriesNames = knownSeries,
+            existingLibraryTags = knownTags,
+            onSave = { updatedMeta ->
+                viewModel.saveCustomMeta(targetCoverItemId, updatedMeta)
+                showEditSeriesTagsDialog = false
+                Toast.makeText(context, "Series & tags saved!", Toast.LENGTH_SHORT).show()
+            },
+            onClearOverrides = {
+                viewModel.clearCustomMeta(targetCoverItemId)
+                showEditSeriesTagsDialog = false
+                Toast.makeText(context, "Series & tag overrides cleared", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showEditSeriesTagsDialog = false }
         )
     }
 

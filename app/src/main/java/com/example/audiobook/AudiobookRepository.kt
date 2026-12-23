@@ -567,37 +567,42 @@ class AudiobookRepository(context: Context) {
     }
 
     fun findNextBookInSeries(current: Audiobook, library: List<Audiobook>): Audiobook? {
-        val currentSeries = deriveSeriesKey(current)
-        if (currentSeries.isBlank()) return null
+        return findNextAudiobookInSeries(current, library, loadAllCustomBookMeta())
+    }
 
-        val seriesBooks = library.filter { deriveSeriesKey(it) == currentSeries }
-        if (seriesBooks.size < 2) return null
+    fun loadAllCustomBookMeta(): Map<String, CustomBookMeta> = synchronized(stateLock) {
+        val store = ensureStoreLoaded()
+        customBookMetaMapFromJson(store.optJSONObject("customMeta"))
+    }
 
-        val ordered = seriesBooks.sortedWith { a, b ->
-            val numA = extractSeriesOrderNumber(a.title)
-            val numB = extractSeriesOrderNumber(b.title)
-            when {
-                numA != null && numB != null && numA != numB -> numA.compareTo(numB)
-                numA != null && numB == null -> -1
-                numA == null && numB != null -> 1
-                else -> compareNatural(a.title, b.title)
+    fun getCustomBookMeta(itemId: String): CustomBookMeta = synchronized(stateLock) {
+        if (itemId.isBlank()) return CustomBookMeta()
+        val store = ensureStoreLoaded()
+        val map = customBookMetaMapFromJson(store.optJSONObject("customMeta"))
+        map[itemId] ?: CustomBookMeta()
+    }
+
+    fun saveCustomBookMeta(itemId: String, meta: CustomBookMeta): Map<String, CustomBookMeta> {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return loadAllCustomBookMeta()
+        val normalized = normalizeCustomBookMeta(meta)
+        val updatedMap = synchronized(stateLock) {
+            val store = ensureStoreLoaded()
+            val current = customBookMetaMapFromJson(store.optJSONObject("customMeta")).toMutableMap()
+            if (normalized.isEmpty()) {
+                current.remove(cleanId)
+            } else {
+                current[cleanId] = normalized
             }
+            store.put("customMeta", customBookMetaMapToJson(current))
+            current.toMap()
         }
-        val idx = ordered.indexOfFirst { it.id == current.id }
-        return if (idx in 0 until ordered.lastIndex) ordered[idx + 1] else null
+        scheduleStoreFlush(immediate = true)
+        return updatedMap
     }
 
-    private fun deriveSeriesKey(book: Audiobook): String {
-        if (book.series.isNotBlank()) return book.series.trim().lowercase(Locale.ROOT)
-        val prefix = book.title.substringBefore(':', "").trim()
-        return if (prefix.length in 3..42 && prefix != book.title.trim()) {
-            prefix.lowercase(Locale.ROOT)
-        } else ""
-    }
-
-    private fun extractSeriesOrderNumber(title: String): Int? {
-        val match = Regex("(?i)(?:book|vol\\.?|volume|part|#|no\\.?)\\s*(\\d+)").find(title)
-        return match?.groupValues?.getOrNull(1)?.toIntOrNull()
+    fun clearCustomBookMeta(itemId: String): Map<String, CustomBookMeta> {
+        return saveCustomBookMeta(itemId, CustomBookMeta())
     }
 
     suspend fun downloadLibrivoxAudiobook(book: DiscoveryBook): Audiobook? = withContext(Dispatchers.IO) {
@@ -767,6 +772,7 @@ class AudiobookRepository(context: Context) {
             root.put("metaCache", JSONObject())
             root.put("chaptersCache", JSONObject())
             root.put("highlights", JSONArray())
+            root.put("customMeta", JSONObject())
         } catch (t: Throwable) {
             Log.w(TAG, "Preference migration encountered non-fatal error", t)
         }
@@ -950,7 +956,8 @@ class AudiobookRepository(context: Context) {
             val isValidBackup = parsedStore.has("books") ||
                 parsedStore.has("ebooks") ||
                 parsedStore.has("progress") ||
-                parsedStore.has("highlights")
+                parsedStore.has("highlights") ||
+                parsedStore.has("customMeta")
             if (!isValidBackup) return@withContext false
 
             synchronized(stateLock) {

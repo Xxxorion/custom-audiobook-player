@@ -60,6 +60,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -773,24 +774,7 @@ private fun extractHeroTintFromBitmap(bitmap: Bitmap?): Color? {
 }
 
 private fun deriveSeriesName(rawSeries: String, rawTitle: String): String {
-    if (rawSeries.isNotBlank()) return rawSeries.trim()
-    val cleanTitle = rawTitle.trim()
-
-    val bookNumMatch = Regex("(?i)^(.+?)(?:[:,\\-—]|\\s+)\\s*(?:book|vol\\.?|volume|part|#)\\s*\\d+").find(cleanTitle)
-    if (bookNumMatch != null) {
-        val prefix = bookNumMatch.groupValues[1].trim()
-        if (prefix.length in 3..45) return prefix
-    }
-
-    val colonPrefix = cleanTitle.substringBefore(':', "").trim()
-    if (colonPrefix.length in 3..38 && colonPrefix != cleanTitle) {
-        return colonPrefix
-    }
-    val dashPrefix = cleanTitle.substringBefore(" - ", "").trim()
-    if (dashPrefix.length in 3..38 && dashPrefix != cleanTitle) {
-        return dashPrefix
-    }
-    return ""
+    return inferFallbackSeriesName(rawSeries, rawTitle)
 }
 
 private fun findFootnoteDefinition(
@@ -1119,6 +1103,9 @@ fun CurrentlyReadingHeroCard(
 fun SmartShelfFilterRow(
     selectedFilter: String,
     onSelectFilter: (String) -> Unit,
+    selectedTag: String? = null,
+    availableTags: List<String> = emptyList(),
+    onSelectTag: ((String?) -> Unit)? = null,
     onOpenQuotesHub: (() -> Unit)? = null
 ) {
     val filters = listOf(
@@ -1128,49 +1115,87 @@ fun SmartShelfFilterRow(
         "FINISHED" to "Finished",
         "SERIES" to "Series"
     )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        filters.forEach { (key, label) ->
-            val isSelected = selectedFilter == key
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            filters.forEach { (key, label) ->
+                val isSelected = selectedFilter == key
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelectFilter(key) },
+                    label = {
+                        Text(
+                            text = label,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.testTag("filter_chip_${key.lowercase(Locale.ROOT)}")
+                )
+            }
+            val isTagsSelected = selectedFilter == "TAG"
+            val tagsChipLabel = if (isTagsSelected && !selectedTag.isNullOrBlank()) {
+                "Tag: $selectedTag"
+            } else if (availableTags.isNotEmpty()) {
+                "Tags (${availableTags.size})"
+            } else {
+                "Tags"
+            }
             FilterChip(
-                selected = isSelected,
-                onClick = { onSelectFilter(key) },
-                label = {
-                    Text(
-                        text = label,
-                        fontSize = 12.5.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                    )
-                },
-                shape = RoundedCornerShape(50)
-            )
-        }
-        if (onOpenQuotesHub != null) {
-            AssistChip(
-                onClick = { onOpenQuotesHub() },
+                selected = isTagsSelected,
+                onClick = { onSelectFilter("TAG") },
                 leadingIcon = {
                     Icon(
-                        Icons.Default.FormatQuote,
+                        imageVector = Icons.AutoMirrored.Filled.Label,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                 },
                 label = {
                     Text(
-                        text = "Quotes Hub",
+                        text = tagsChipLabel,
                         fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+                        fontWeight = if (isTagsSelected) FontWeight.Bold else FontWeight.Medium
                     )
                 },
-                shape = RoundedCornerShape(50)
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.testTag("filter_chip_tags")
+            )
+            if (onOpenQuotesHub != null) {
+                AssistChip(
+                    onClick = { onOpenQuotesHub() },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.FormatQuote,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = "Quotes Hub",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    shape = RoundedCornerShape(50)
+                )
+            }
+        }
+        if (selectedFilter == "TAG" && onSelectTag != null) {
+            ShelfTagFilterStrip(
+                availableTags = availableTags,
+                selectedTag = selectedTag,
+                onSelectTag = onSelectTag
             )
         }
     }
@@ -2485,7 +2510,19 @@ fun BookshelfContent(
         books.find { it.id == activeBookId } ?: books.firstOrNull()
     }
 
-    val filteredBooks = remember(books, viewModel.smartShelfFilter, viewModel.progressRevision, viewModel.completedBooksCount) {
+    val availableTags = remember(viewModel.customMetaRevision) {
+        viewModel.allKnownTags()
+    }
+    val customMetaMap = viewModel.customMetaMap
+
+    val filteredBooks = remember(
+        books,
+        viewModel.smartShelfFilter,
+        viewModel.selectedTagFilter,
+        viewModel.progressRevision,
+        viewModel.completedBooksCount,
+        viewModel.customMetaRevision
+    ) {
         when (viewModel.smartShelfFilter) {
             "READING" -> books.filter { viewModel.getAudiobookStatus(it) == "READING" }
             "UNREAD" -> books.filter { viewModel.getAudiobookStatus(it) == "UNREAD" }
@@ -2497,12 +2534,24 @@ fun BookshelfContent(
                     .eachCount()
 
                 books.filter { b ->
-                    deriveSeriesName(b.series, b.title).isNotBlank() ||
+                    resolveEffectiveSeriesName(b.id, b.series, b.title, customMetaMap).isNotBlank() ||
+                        customMetaMap[b.id]?.seriesOrder != null ||
                         (authorCounts[b.author.lowercase(Locale.ROOT)] ?: 0) >= 2
-                }.sortedWith(
-                    compareBy<Audiobook> { deriveSeriesName(it.series, it.title).ifBlank { it.author } }
-                        .thenComparator { a, b -> compareNatural(a.title, b.title) }
-                )
+                }.sortedWith { a, b ->
+                    val seriesA = resolveEffectiveSeriesName(a.id, a.series, a.title, customMetaMap).ifBlank { a.author }
+                    val seriesB = resolveEffectiveSeriesName(b.id, b.series, b.title, customMetaMap).ifBlank { b.author }
+                    val groupCmp = compareNatural(seriesA, seriesB)
+                    if (groupCmp != 0) groupCmp
+                    else compareBooksWithinSeries(a.id, a.title, b.id, b.title, customMetaMap)
+                }
+            }
+            "TAG" -> {
+                val activeTag = viewModel.selectedTagFilter
+                if (!activeTag.isNullOrBlank()) {
+                    books.filter { itemHasTag(it.id, activeTag, customMetaMap) }
+                } else {
+                    books.filter { customMetaMap[it.id]?.tags?.isNotEmpty() == true }
+                }
             }
             else -> books
         }
@@ -2512,16 +2561,24 @@ fun BookshelfContent(
         SmartShelfFilterRow(
             selectedFilter = viewModel.smartShelfFilter,
             onSelectFilter = { viewModel.updateSmartShelfFilter(it) },
+            selectedTag = viewModel.selectedTagFilter,
+            availableTags = availableTags,
+            onSelectTag = { tag -> viewModel.updateSelectedTagFilter(tag) },
             onOpenQuotesHub = { showQuotesHub = true }
         )
 
         if (filteredBooks.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (viewModel.smartShelfFilter == "SERIES") {
-                        "No multi-book series found in your Audiobook library yet."
-                    } else {
-                        "No audiobooks match the '${viewModel.smartShelfFilter.lowercase(Locale.ROOT)}' filter."
+                    text = when {
+                        viewModel.smartShelfFilter == "SERIES" ->
+                            "No multi-book series found in your Audiobook library yet. Long-press a book to set its Series Name & Order."
+                        viewModel.smartShelfFilter == "TAG" && !viewModel.selectedTagFilter.isNullOrBlank() ->
+                            "No audiobooks tagged '${viewModel.selectedTagFilter}' yet."
+                        viewModel.smartShelfFilter == "TAG" ->
+                            "No tagged audiobooks yet. Long-press any book to add custom tags."
+                        else ->
+                            "No audiobooks match the '${viewModel.smartShelfFilter.lowercase(Locale.ROOT)}' filter."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2725,7 +2782,18 @@ fun EbookShelfContent(
     val heroProgress = if (heroTotalChaps > 0) ((heroCurrChap + 1).toFloat() / heroTotalChaps).coerceIn(0.02f, 1f) else 0f
     val heroSubtitle = if (heroTotalChaps > 0) "Chapter ${heroCurrChap + 1} of $heroTotalChaps" else "${heroEbook?.format ?: "EPUB"} eBook"
 
-    val filteredEbooks = remember(ebooks, viewModel.smartShelfFilter, viewModel.progressRevision) {
+    val availableTags = remember(viewModel.customMetaRevision) {
+        viewModel.allKnownTags()
+    }
+    val customMetaMap = viewModel.customMetaMap
+
+    val filteredEbooks = remember(
+        ebooks,
+        viewModel.smartShelfFilter,
+        viewModel.selectedTagFilter,
+        viewModel.progressRevision,
+        viewModel.customMetaRevision
+    ) {
         when (viewModel.smartShelfFilter) {
             "READING" -> ebooks.filter { viewModel.getEbookStatus(it) == "READING" }
             "UNREAD" -> ebooks.filter { viewModel.getEbookStatus(it) == "UNREAD" }
@@ -2737,12 +2805,24 @@ fun EbookShelfContent(
                     .eachCount()
 
                 ebooks.filter { eb ->
-                    deriveSeriesName("", eb.title).isNotBlank() ||
+                    resolveEffectiveSeriesName(eb.id, "", eb.title, customMetaMap).isNotBlank() ||
+                        customMetaMap[eb.id]?.seriesOrder != null ||
                         (authorCounts[eb.author.lowercase(Locale.ROOT)] ?: 0) >= 2
-                }.sortedWith(
-                    compareBy<Ebook> { deriveSeriesName("", it.title).ifBlank { it.author } }
-                        .thenComparator { a, b -> compareNatural(a.title, b.title) }
-                )
+                }.sortedWith { a, b ->
+                    val seriesA = resolveEffectiveSeriesName(a.id, "", a.title, customMetaMap).ifBlank { a.author }
+                    val seriesB = resolveEffectiveSeriesName(b.id, "", b.title, customMetaMap).ifBlank { b.author }
+                    val groupCmp = compareNatural(seriesA, seriesB)
+                    if (groupCmp != 0) groupCmp
+                    else compareBooksWithinSeries(a.id, a.title, b.id, b.title, customMetaMap)
+                }
+            }
+            "TAG" -> {
+                val activeTag = viewModel.selectedTagFilter
+                if (!activeTag.isNullOrBlank()) {
+                    ebooks.filter { itemHasTag(it.id, activeTag, customMetaMap) }
+                } else {
+                    ebooks.filter { customMetaMap[it.id]?.tags?.isNotEmpty() == true }
+                }
             }
             else -> ebooks
         }
@@ -2752,16 +2832,24 @@ fun EbookShelfContent(
         SmartShelfFilterRow(
             selectedFilter = viewModel.smartShelfFilter,
             onSelectFilter = { viewModel.updateSmartShelfFilter(it) },
+            selectedTag = viewModel.selectedTagFilter,
+            availableTags = availableTags,
+            onSelectTag = { tag -> viewModel.updateSelectedTagFilter(tag) },
             onOpenQuotesHub = { showQuotesHub = true }
         )
 
         if (filteredEbooks.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (viewModel.smartShelfFilter == "SERIES") {
-                        "No multi-book series found on your eBooks shelf yet."
-                    } else {
-                        "No eBooks match the '${viewModel.smartShelfFilter.lowercase(Locale.ROOT)}' filter."
+                    text = when {
+                        viewModel.smartShelfFilter == "SERIES" ->
+                            "No multi-book series found on your eBooks shelf yet. Long-press an eBook to set its Series Name & Order."
+                        viewModel.smartShelfFilter == "TAG" && !viewModel.selectedTagFilter.isNullOrBlank() ->
+                            "No eBooks tagged '${viewModel.selectedTagFilter}' yet."
+                        viewModel.smartShelfFilter == "TAG" ->
+                            "No tagged eBooks yet. Long-press any eBook to add custom tags."
+                        else ->
+                            "No eBooks match the '${viewModel.smartShelfFilter.lowercase(Locale.ROOT)}' filter."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2923,11 +3011,35 @@ fun EbookCardWrapper(
     val progress = if (totalChaps > 0) ((currChap + 1).toFloat() / totalChaps).coerceIn(0.02f, 1f) else 0f
     val isVisualPageFormat = ebook.format.uppercase(Locale.ROOT) in VISUAL_PAGE_EBOOK_FORMATS
     val unitLabel = if (isVisualPageFormat) "Section" else "Chapter"
-    val seriesLabel = remember(ebook.title) { deriveSeriesName("", ebook.title) }
+    val customMeta = remember(ebook.id, viewModel.customMetaRevision) {
+        viewModel.getCustomMeta(ebook.id)
+    }
+    val seriesLabel = remember(ebook.id, ebook.title, viewModel.customMetaRevision) {
+        resolveEffectiveSeriesName(ebook.id, "", ebook.title, viewModel.customMetaMap)
+    }
+    val seriesOrderBadge = remember(ebook.id, ebook.title, viewModel.customMetaRevision) {
+        formatSeriesOrderBadge(resolveEffectiveSeriesOrder(ebook.id, ebook.title, viewModel.customMetaMap))
+    }
+    val isCrossShelfSeries = remember(seriesLabel, viewModel.books, viewModel.ebooks, viewModel.customMetaRevision) {
+        seriesLabel.isNotBlank() && viewModel.crossShelfSeriesKeys().contains(seriesLabel.lowercase(Locale.ROOT))
+    }
+    val formattedSeriesDisplay = remember(seriesLabel, seriesOrderBadge) {
+        when {
+            seriesLabel.isNotBlank() && seriesOrderBadge.isNotBlank() -> "$seriesLabel $seriesOrderBadge"
+            seriesLabel.isNotBlank() -> seriesLabel
+            seriesOrderBadge.isNotBlank() -> "Book $seriesOrderBadge"
+            else -> ""
+        }
+    }
     val subtitle = when {
-        viewModel.smartShelfFilter == "SERIES" && seriesLabel.isNotBlank() -> "Series: $seriesLabel"
+        viewModel.smartShelfFilter == "SERIES" && formattedSeriesDisplay.isNotBlank() -> "Series: $formattedSeriesDisplay"
         totalChaps > 0 -> "$unitLabel ${currChap + 1} of $totalChaps"
         else -> "${ebook.format} eBook"
+    }
+    val authorLine = if (customMeta.customSeries.isNotBlank() && viewModel.smartShelfFilter != "SERIES") {
+        "$formattedSeriesDisplay • ${ebook.author}"
+    } else {
+        ebook.author
     }
 
     if (viewMode == "GRID") {
@@ -2952,7 +3064,7 @@ fun EbookCardWrapper(
             )
             Spacer(Modifier.height(8.dp))
             Text(ebook.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(ebook.author, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(authorLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -2960,6 +3072,11 @@ fun EbookCardWrapper(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (isCrossShelfSeries) {
+                Spacer(Modifier.height(3.dp))
+                CrossShelfSeriesBadge()
+            }
+            BookTagPillsRow(tags = customMeta.tags)
         }
     } else {
         Card(
@@ -2986,8 +3103,13 @@ fun EbookCardWrapper(
                 Spacer(Modifier.width(16.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(ebook.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(ebook.author, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                    Text(authorLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (isCrossShelfSeries) {
+                        Spacer(Modifier.height(3.dp))
+                        CrossShelfSeriesBadge()
+                    }
+                    BookTagPillsRow(tags = customMeta.tags)
                 }
                 Icon(Icons.Default.MenuBook, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             }
@@ -6057,10 +6179,29 @@ fun BookCardWrapper(
         }
     }
 
-    val seriesName = remember(book.series, book.title) { deriveSeriesName(book.series, book.title) }
+    val customMeta = remember(book.id, viewModel.customMetaRevision) {
+        viewModel.getCustomMeta(book.id)
+    }
+    val seriesName = remember(book.id, book.series, book.title, viewModel.customMetaRevision) {
+        resolveEffectiveSeriesName(book.id, book.series, book.title, viewModel.customMetaMap)
+    }
+    val seriesOrderBadge = remember(book.id, book.title, viewModel.customMetaRevision) {
+        formatSeriesOrderBadge(resolveEffectiveSeriesOrder(book.id, book.title, viewModel.customMetaMap))
+    }
+    val isCrossShelfSeries = remember(seriesName, viewModel.books, viewModel.ebooks, viewModel.customMetaRevision) {
+        seriesName.isNotBlank() && viewModel.crossShelfSeriesKeys().contains(seriesName.lowercase(Locale.ROOT))
+    }
+    val formattedSeriesDisplay = remember(seriesName, seriesOrderBadge) {
+        when {
+            seriesName.isNotBlank() && seriesOrderBadge.isNotBlank() -> "$seriesName $seriesOrderBadge"
+            seriesName.isNotBlank() -> seriesName
+            seriesOrderBadge.isNotBlank() -> "Book $seriesOrderBadge"
+            else -> ""
+        }
+    }
     val displayProgress = if (isSelected && liveProgress != null && liveProgress > 0f) liveProgress else savedProgress
     val displaySubtitle = when {
-        viewModel.smartShelfFilter == "SERIES" && seriesName.isNotBlank() -> "Series: $seriesName"
+        viewModel.smartShelfFilter == "SERIES" && formattedSeriesDisplay.isNotBlank() -> "Series: $formattedSeriesDisplay"
         isSelected && !liveSubtitle.isNullOrEmpty() -> liveSubtitle
         else -> savedSubtitle
     }
@@ -6071,6 +6212,9 @@ fun BookCardWrapper(
             coverArt = cardArt,
             progress = displayProgress,
             subtitleText = displaySubtitle,
+            effectiveSeriesDisplay = formattedSeriesDisplay,
+            isCrossShelfSeries = isCrossShelfSeries,
+            tags = customMeta.tags,
             isSelected = isSelected,
             onClick = { onSelectBook(book) },
             onLongClick = { onLongPressBook(book) }
@@ -6081,6 +6225,9 @@ fun BookCardWrapper(
             coverArt = cardArt,
             progress = displayProgress,
             subtitleText = displaySubtitle,
+            effectiveSeriesDisplay = formattedSeriesDisplay,
+            isCrossShelfSeries = isCrossShelfSeries,
+            tags = customMeta.tags,
             isSelected = isSelected,
             onClick = { onSelectBook(book) },
             onLongClick = { onLongPressBook(book) }
@@ -6095,6 +6242,9 @@ fun GridBookCard(
     coverArt: ImageBitmap?,
     progress: Float,
     subtitleText: String,
+    effectiveSeriesDisplay: String = book.series,
+    isCrossShelfSeries: Boolean = false,
+    tags: List<String> = emptyList(),
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -6117,7 +6267,7 @@ fun GridBookCard(
         Spacer(Modifier.height(8.dp))
         Text(book.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
-            text = if (book.series.isNotEmpty()) "${book.series} • ${book.author}" else book.author,
+            text = if (effectiveSeriesDisplay.isNotBlank()) "$effectiveSeriesDisplay • ${book.author}" else book.author,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -6132,6 +6282,11 @@ fun GridBookCard(
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (isCrossShelfSeries) {
+            Spacer(Modifier.height(3.dp))
+            CrossShelfSeriesBadge()
+        }
+        BookTagPillsRow(tags = tags)
     }
 }
 
@@ -6142,6 +6297,9 @@ fun ListBookCard(
     coverArt: ImageBitmap?,
     progress: Float,
     subtitleText: String,
+    effectiveSeriesDisplay: String = book.series,
+    isCrossShelfSeries: Boolean = false,
+    tags: List<String> = emptyList(),
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -6168,7 +6326,7 @@ fun ListBookCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(book.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    text = if (book.series.isNotEmpty()) "${book.series} • ${book.author}" else book.author,
+                    text = if (effectiveSeriesDisplay.isNotBlank()) "$effectiveSeriesDisplay • ${book.author}" else book.author,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -6183,6 +6341,11 @@ fun ListBookCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (isCrossShelfSeries) {
+                    Spacer(Modifier.height(3.dp))
+                    CrossShelfSeriesBadge()
+                }
+                BookTagPillsRow(tags = tags)
             }
 
             Icon(
