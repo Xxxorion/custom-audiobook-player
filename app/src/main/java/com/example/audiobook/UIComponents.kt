@@ -33,9 +33,12 @@ import android.text.TextPaint
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -51,6 +54,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,6 +85,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -93,6 +98,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -3006,7 +3012,10 @@ fun EpubReaderScreen(
     onSelectChapter: (Int) -> Unit,
     onUpdateFontSize: (Float) -> Unit,
     onUpdateTheme: (String) -> Unit,
-    onReloadEbook: () -> Unit = {}
+    onReloadEbook: () -> Unit = {},
+    volumeKeyPageTurnEvents: SharedFlow<Int>? = null,
+    onReaderActiveChanged: (Boolean) -> Unit = {},
+    onTtsPlayingChanged: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember { repository.getPreferences() }
@@ -3028,6 +3037,23 @@ fun EpubReaderScreen(
     var customTextHex by remember { mutableStateOf(prefs.getString("ebook_custom_text_hex", "#E6EFEA") ?: "#E6EFEA") }
     var showCustomizeLayoutDrawer by remember { mutableStateOf(false) }
     var showCustomThemeBuilder by remember { mutableStateOf(false) }
+
+    // Reading mode: PAGE_CURL (default), SIMPLE_SLIDE, or CONTINUOUS_SCROLL
+    var readingMode by remember {
+        mutableStateOf(prefs.getString(PREF_EBOOK_READING_MODE, READING_MODE_PAGE_CURL) ?: READING_MODE_PAGE_CURL)
+    }
+    val isContinuousScroll = readingMode == READING_MODE_CONTINUOUS_SCROLL && !isVisualPageMode
+    val isSimpleSlide = readingMode == READING_MODE_SIMPLE_SLIDE
+    var scrollChromeBarsVisible by remember { mutableStateOf(true) }
+
+    // Adaptive Kindle-style reading pace & footer display mode
+    var footerMode by remember {
+        mutableStateOf(prefs.getString(PREF_EBOOK_FOOTER_MODE, FOOTER_MODE_CHAPTER_TIME) ?: FOOTER_MODE_CHAPTER_TIME)
+    }
+    var readingPaceState by remember { mutableStateOf(loadReadingPaceState(prefs)) }
+    var lastPageTurnTimestampMs by remember(ebook.id, currentChapterIndex) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
 
     // Item 4: Search in this book state
     var showInBookSearchDialog by remember { mutableStateOf(false) }
@@ -3262,6 +3288,25 @@ fun EpubReaderScreen(
     var liveTipYNorm by remember { mutableFloatStateOf(0.68f) }
     val curlTipXAnim = remember { Animatable(1f) }
     val curlTipYAnim = remember { Animatable(0.68f) }
+    var liveSlideProgress by remember { mutableFloatStateOf(0f) }
+    val slideProgressAnim = remember { Animatable(0f) }
+
+    // Report active reader & TTS state to MainActivity for hardware volume-key interception
+    DisposableEffect(Unit) {
+        onReaderActiveChanged(true)
+        onDispose {
+            onReaderActiveChanged(false)
+            onTtsPlayingChanged(false)
+        }
+    }
+    LaunchedEffect(isTtsPlaying) {
+        onTtsPlayingChanged(isTtsPlaying)
+    }
+    LaunchedEffect(isContinuousScroll) {
+        if (!isContinuousScroll) {
+            scrollChromeBarsVisible = true
+        }
+    }
 
     fun saveHighlightForPassage(passage: String, colorHex: String, noteText: String = "") {
         val clean = passage.trim()
@@ -3308,101 +3353,112 @@ fun EpubReaderScreen(
         val useDualSpread = isWideScreen && dualPageSpreadEnabled && !isVisualPageMode
         val pageStep = if (useDualSpread) 2 else 1
 
+        val showTopAndBottomBars = !isContinuousScroll || scrollChromeBarsVisible
+
         Column(modifier = Modifier.fillMaxSize()) {
-            Surface(
-                color = bgColor,
-                tonalElevation = 0.dp,
-                modifier = Modifier.fillMaxWidth()
+            AnimatedVisibility(
+                visible = showTopAndBottomBars,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180))
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    if (!isEmbeddedPane) {
-                        IconButton(onClick = onBackToShelf) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = "Back", tint = accentColor)
-                        }
-                    } else if (onToggleFullScreen != null) {
-                        IconButton(onClick = onToggleFullScreen) {
-                            Icon(
-                                imageVector = if (isFullScreen) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
-                                contentDescription = "Toggle Full Screen",
-                                tint = accentColor
-                            )
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 4.dp)
-                            .clickable { showTocDialog = true },
-                        horizontalAlignment = Alignment.CenterHorizontally
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        color = bgColor,
+                        tonalElevation = 0.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = ebook.title,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp,
-                            color = textColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = currentChapter?.title ?: if (isVisualPageMode) "Page ${currentChapterIndex + 1}" else "Loading...",
-                            fontSize = 11.sp,
-                            color = accentColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (!isVisualPageMode) {
-                            IconButton(onClick = { showInBookSearchDialog = true }) {
-                                Icon(Icons.Default.Search, contentDescription = "Search in book", tint = accentColor)
-                            }
-                            IconButton(
-                                onClick = {
-                                    isTtsBarVisible = !isTtsBarVisible
-                                    if (!isTtsBarVisible) {
-                                        isTtsPlaying = false
-                                        ttsEngine?.stop()
-                                    }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            if (!isEmbeddedPane) {
+                                IconButton(onClick = onBackToShelf) {
+                                    Icon(Icons.Default.ChevronLeft, contentDescription = "Back", tint = accentColor)
                                 }
+                            } else if (onToggleFullScreen != null) {
+                                IconButton(onClick = onToggleFullScreen) {
+                                    Icon(
+                                        imageVector = if (isFullScreen) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                                        contentDescription = "Toggle Full Screen",
+                                        tint = accentColor
+                                    )
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp)
+                                    .clickable { showTocDialog = true },
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.VolumeUp,
-                                    contentDescription = "Read Aloud (TTS)",
-                                    tint = if (isTtsPlaying) MaterialTheme.colorScheme.primary else accentColor
+                                Text(
+                                    text = ebook.title,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    color = textColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = currentChapter?.title ?: if (isVisualPageMode) "Page ${currentChapterIndex + 1}" else "Loading...",
+                                    fontSize = 11.sp,
+                                    color = accentColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-                        IconButton(onClick = { showQuotesHubSheet = true }) {
-                            Icon(Icons.Default.FormatQuote, contentDescription = "Quotes & Highlights Hub", tint = accentColor)
-                        }
-                        IconButton(onClick = { showTocDialog = true }) {
-                            Icon(Icons.Default.FormatListNumbered, contentDescription = "Chapters", tint = accentColor)
-                        }
-                        TextButton(
-                            onClick = { showReaderSettings = true },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = "Aa",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Serif,
-                                color = accentColor
-                            )
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (!isVisualPageMode) {
+                                    IconButton(onClick = { showInBookSearchDialog = true }) {
+                                        Icon(Icons.Default.Search, contentDescription = "Search in book", tint = accentColor)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            isTtsBarVisible = !isTtsBarVisible
+                                            if (!isTtsBarVisible) {
+                                                isTtsPlaying = false
+                                                ttsEngine?.stop()
+                                            }
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.VolumeUp,
+                                            contentDescription = "Read Aloud (TTS)",
+                                            tint = if (isTtsPlaying) MaterialTheme.colorScheme.primary else accentColor
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { showQuotesHubSheet = true }) {
+                                    Icon(Icons.Default.FormatQuote, contentDescription = "Quotes & Highlights Hub", tint = accentColor)
+                                }
+                                IconButton(onClick = { showTocDialog = true }) {
+                                    Icon(Icons.Default.FormatListNumbered, contentDescription = "Chapters", tint = accentColor)
+                                }
+                                TextButton(
+                                    onClick = { showReaderSettings = true },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("ebook_appearance_button")
+                                ) {
+                                    Text(
+                                        text = "Aa",
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Serif,
+                                        color = accentColor
+                                    )
+                                }
+                            }
                         }
                     }
+
+                    HorizontalDivider(color = accentColor.copy(alpha = 0.14f))
                 }
             }
-
-            HorizontalDivider(color = accentColor.copy(alpha = 0.14f))
 
             BoxWithConstraints(
                 modifier = Modifier
@@ -3412,8 +3468,9 @@ fun EpubReaderScreen(
             ) {
                 val density = LocalDensity.current
                 val bottomBarHeightDp = 48.dp
+                val effectiveBottomBarDp = if (showTopAndBottomBars) bottomBarHeightDp else 0.dp
                 val canvasWidthPx = with(density) { maxWidth.toPx().toInt().coerceAtLeast(100) }
-                val canvasHeightPx = with(density) { (maxHeight - bottomBarHeightDp).toPx().toInt().coerceAtLeast(100) }
+                val canvasHeightPx = with(density) { (maxHeight - effectiveBottomBarDp).toPx().toInt().coerceAtLeast(100) }
                 val fontSizePx = with(density) { fontSizeSp.sp.toPx() }
                 val singleColumnWidthPx = if (useDualSpread) ((canvasWidthPx - 24) / 2).coerceAtLeast(100) else canvasWidthPx
 
@@ -3480,14 +3537,118 @@ fun EpubReaderScreen(
                     }
                 }
 
-                val canGoNext = (subPageIndex + pageStep < subPages.size) || (currentChapterIndex + 1 < resolvedChapters.size)
-                val canGoPrev = (subPageIndex > 0) || (currentChapterIndex > 0)
+                val canGoNext = if (isContinuousScroll) {
+                    currentChapterIndex + 1 < resolvedChapters.size
+                } else {
+                    (subPageIndex + pageStep < subPages.size) || (currentChapterIndex + 1 < resolvedChapters.size)
+                }
+                val canGoPrev = if (isContinuousScroll) {
+                    currentChapterIndex > 0
+                } else {
+                    (subPageIndex > 0) || (currentChapterIndex > 0)
+                }
+
+                val chapterScrollState = remember(ebook.id, currentChapterIndex, readingMode) {
+                    ScrollState(0)
+                }
+                var hasRestoredScrollOffset by remember(ebook.id, currentChapterIndex, readingMode) {
+                    mutableStateOf(false)
+                }
+
+                LaunchedEffect(isContinuousScroll, ebook.id, currentChapterIndex, chapterScrollState.maxValue) {
+                    if (isContinuousScroll && !hasRestoredScrollOffset && chapterScrollState.maxValue > 0) {
+                        val chapLen = (currentChapter?.bodyText?.length ?: 0).coerceAtLeast(1)
+                        val frac = (activeCharOffset.toFloat() / chapLen.toFloat()).coerceIn(0f, 1f)
+                        val targetPx = (frac * chapterScrollState.maxValue).roundToInt().coerceIn(0, chapterScrollState.maxValue)
+                        chapterScrollState.scrollTo(targetPx)
+                        hasRestoredScrollOffset = true
+                    } else if (isContinuousScroll && !hasRestoredScrollOffset && (currentChapter?.bodyText?.length ?: 0) > 0 && chapterScrollState.maxValue == 0) {
+                        hasRestoredScrollOffset = true
+                    }
+                }
+
+                LaunchedEffect(isContinuousScroll, ebook.id, currentChapterIndex) {
+                    if (!isContinuousScroll) return@LaunchedEffect
+                    var lastPaceSampleOffset = activeCharOffset
+                    var lastPaceSampleMs = System.currentTimeMillis()
+                    var lastSavedOffset = activeCharOffset
+                    snapshotFlow { Pair(chapterScrollState.value, chapterScrollState.maxValue) }
+                        .collect { (scrollVal, maxVal) ->
+                            if (maxVal <= 0 || !hasRestoredScrollOffset) return@collect
+                            val chapLen = currentChapter?.bodyText?.length ?: 0
+                            if (chapLen <= 0) return@collect
+                            val approxOffset = ((scrollVal.toFloat() / maxVal.toFloat()) * chapLen.toFloat())
+                                .roundToInt()
+                                .coerceIn(0, chapLen)
+                            activeCharOffset = approxOffset
+
+                            val nowMs = System.currentTimeMillis()
+                            val elapsedMs = nowMs - lastPaceSampleMs
+                            if (elapsedMs > MAX_ACTIVE_READING_INTERVAL_MS) {
+                                lastPaceSampleMs = nowMs
+                                lastPaceSampleOffset = approxOffset
+                            } else {
+                                val deltaChars = approxOffset - lastPaceSampleOffset
+                                if (deltaChars >= 220 && elapsedMs >= MIN_ACTIVE_READING_INTERVAL_MS) {
+                                    val updatedPace = recordReadingPaceSample(readingPaceState, deltaChars, elapsedMs)
+                                    if (updatedPace != readingPaceState) {
+                                        readingPaceState = updatedPace
+                                        saveReadingPaceState(prefs, updatedPace)
+                                    }
+                                    lastPaceSampleMs = nowMs
+                                    lastPaceSampleOffset = approxOffset
+                                } else if (deltaChars < -220) {
+                                    lastPaceSampleMs = nowMs
+                                    lastPaceSampleOffset = approxOffset
+                                }
+                            }
+
+                            if (abs(approxOffset - lastSavedOffset) >= 80 || scrollVal == 0 || scrollVal >= maxVal - 4) {
+                                lastSavedOffset = approxOffset
+                                repository.saveEbookProgress(
+                                    ebook.id,
+                                    currentChapterIndex,
+                                    resolvedChapters.size.coerceAtLeast(1),
+                                    approxOffset
+                                )
+                            }
+                        }
+                }
+
+                DisposableEffect(isContinuousScroll, ebook.id, currentChapterIndex) {
+                    onDispose {
+                        if (isContinuousScroll) {
+                            repository.saveEbookProgress(
+                                ebook.id,
+                                currentChapterIndex,
+                                resolvedChapters.size.coerceAtLeast(1),
+                                activeCharOffset
+                            )
+                        }
+                    }
+                }
 
                 fun commitNextPage() {
                     selectedPassageText = null
                     ttsSentenceIndex = 0
+                    if (!isVisualPageMode && !isContinuousScroll) {
+                        val leftLen = subPages.getOrElse(subPageIndex) { "" }.length
+                        val rightLen = if (useDualSpread) subPages.getOrElse(subPageIndex + 1) { "" }.length else 0
+                        val charsOnPage = leftLen + rightLen
+                        val nowMs = System.currentTimeMillis()
+                        val updatedPace = recordReadingPaceSample(
+                            current = readingPaceState,
+                            charsRead = charsOnPage,
+                            elapsedMs = nowMs - lastPageTurnTimestampMs
+                        )
+                        if (updatedPace != readingPaceState) {
+                            readingPaceState = updatedPace
+                            saveReadingPaceState(prefs, updatedPace)
+                        }
+                        lastPageTurnTimestampMs = nowMs
+                    }
                     recordReadingActivity(prefs, pagesAdded = pageStep, minutesAdded = 0)
-                    if (subPageIndex + pageStep < subPages.size) {
+                    if (!isContinuousScroll && subPageIndex + pageStep < subPages.size) {
                         subPageIndex += pageStep
                         val newOffset = subPageCharOffsets.getOrElse(subPageIndex) { 0 }
                         activeCharOffset = newOffset
@@ -3507,19 +3668,40 @@ fun EpubReaderScreen(
                 fun commitPrevPage() {
                     selectedPassageText = null
                     ttsSentenceIndex = 0
-                    if (subPageIndex > 0) {
+                    lastPageTurnTimestampMs = System.currentTimeMillis()
+                    if (!isContinuousScroll && subPageIndex > 0) {
                         subPageIndex = (subPageIndex - pageStep).coerceAtLeast(0)
                         val newOffset = subPageCharOffsets.getOrElse(subPageIndex) { 0 }
                         activeCharOffset = newOffset
                         repository.saveEbookProgress(ebook.id, currentChapterIndex, resolvedChapters.size.coerceAtLeast(1), newOffset)
                     } else if (currentChapterIndex > 0) {
-                        startAtLastSubPage = true
+                        startAtLastSubPage = !isContinuousScroll
+                        if (isContinuousScroll) {
+                            activeCharOffset = 0
+                            repository.saveEbookCharOffset(ebook.id, 0)
+                        }
                         onSelectChapter(currentChapterIndex - 1)
                     }
                 }
 
                 fun animatePageTurnForward(tapYNorm: Float = 0.68f) {
-                    if (!canGoNext || curlDirection != 0 || curlTipXAnim.isRunning) return
+                    if (isContinuousScroll) {
+                        if (canGoNext) commitNextPage()
+                        return
+                    }
+                    if (!canGoNext || curlDirection != 0 || curlTipXAnim.isRunning || slideProgressAnim.isRunning) return
+                    if (isSimpleSlide) {
+                        coroutineScope.launch {
+                            isCurlDragging = false
+                            slideProgressAnim.snapTo(0f)
+                            curlDirection = 1
+                            slideProgressAnim.animateTo(1f, tween(durationMillis = 250, easing = FastOutSlowInEasing))
+                            commitNextPage()
+                            curlDirection = 0
+                            slideProgressAnim.snapTo(0f)
+                        }
+                        return
+                    }
                     val anchorY = tapYNorm.coerceIn(0.14f, 0.86f)
                     val arcY = if (anchorY >= 0.5f) {
                         (anchorY - 0.16f).coerceIn(0.16f, 0.84f)
@@ -3546,7 +3728,23 @@ fun EpubReaderScreen(
                 }
 
                 fun animatePageTurnBackward(tapYNorm: Float = 0.68f) {
-                    if (!canGoPrev || curlDirection != 0 || curlTipXAnim.isRunning) return
+                    if (isContinuousScroll) {
+                        if (canGoPrev) commitPrevPage()
+                        return
+                    }
+                    if (!canGoPrev || curlDirection != 0 || curlTipXAnim.isRunning || slideProgressAnim.isRunning) return
+                    if (isSimpleSlide) {
+                        coroutineScope.launch {
+                            isCurlDragging = false
+                            slideProgressAnim.snapTo(0f)
+                            curlDirection = -1
+                            slideProgressAnim.animateTo(1f, tween(durationMillis = 250, easing = FastOutSlowInEasing))
+                            commitPrevPage()
+                            curlDirection = 0
+                            slideProgressAnim.snapTo(0f)
+                        }
+                        return
+                    }
                     val anchorY = tapYNorm.coerceIn(0.14f, 0.86f)
                     val arcY = if (anchorY >= 0.5f) {
                         (anchorY - 0.15f).coerceIn(0.16f, 0.84f)
@@ -3572,10 +3770,53 @@ fun EpubReaderScreen(
                     }
                 }
 
+                // Collect hardware Volume Down (+1) / Volume Up (-1) events from MainActivity
+                val currentAnimateForward by rememberUpdatedState(::animatePageTurnForward)
+                val currentAnimateBackward by rememberUpdatedState(::animatePageTurnBackward)
+                val currentCommitNext by rememberUpdatedState(::commitNextPage)
+                val currentCommitPrev by rememberUpdatedState(::commitPrevPage)
+                val currentIsContinuousScroll by rememberUpdatedState(isContinuousScroll)
+                val currentScrollState by rememberUpdatedState(chapterScrollState)
+                val currentViewportHeightPx by rememberUpdatedState(canvasHeightPx)
+                val currentCanGoNext by rememberUpdatedState(canGoNext)
+                val currentCanGoPrev by rememberUpdatedState(canGoPrev)
+
+                LaunchedEffect(volumeKeyPageTurnEvents) {
+                    volumeKeyPageTurnEvents?.collect { direction ->
+                        if (currentIsContinuousScroll) {
+                            val stepPx = (currentViewportHeightPx * 0.82f).roundToInt().coerceAtLeast(180)
+                            if (direction > 0) {
+                                if (currentScrollState.value < currentScrollState.maxValue - 4) {
+                                    currentScrollState.animateScrollTo(
+                                        (currentScrollState.value + stepPx).coerceAtMost(currentScrollState.maxValue)
+                                    )
+                                } else if (currentCanGoNext) {
+                                    currentCommitNext()
+                                }
+                            } else {
+                                if (currentScrollState.value > 4) {
+                                    currentScrollState.animateScrollTo(
+                                        (currentScrollState.value - stepPx).coerceAtLeast(0)
+                                    )
+                                } else if (currentCanGoPrev) {
+                                    currentCommitPrev()
+                                }
+                            }
+                        } else {
+                            if (direction > 0) {
+                                currentAnimateForward(0.68f)
+                            } else {
+                                currentAnimateBackward(0.68f)
+                            }
+                        }
+                    }
+                }
+
                 fun animateJumpToChapter(targetIdx: Int, targetSubPage: Int = 0, recordReturnPill: Boolean = true) {
-                    if (targetIdx !in resolvedChapters.indices || curlDirection != 0 || curlTipXAnim.isRunning) return
+                    if (targetIdx !in resolvedChapters.indices || curlDirection != 0 || curlTipXAnim.isRunning || slideProgressAnim.isRunning) return
                     selectedPassageText = null
                     ttsSentenceIndex = 0
+                    lastPageTurnTimestampMs = System.currentTimeMillis()
                     if (recordReturnPill && abs(targetIdx - currentChapterIndex) >= 1) {
                         returnBookmark = ReaderReturnBookmark(
                             chapterIndex = currentChapterIndex,
@@ -3583,7 +3824,31 @@ fun EpubReaderScreen(
                             label = "Ch ${currentChapterIndex + 1} • Pg ${subPageIndex + 1}"
                         )
                     }
+                    if (isContinuousScroll) {
+                        startAtLastSubPage = false
+                        pendingReturnSubPage = targetSubPage
+                        subPageIndex = targetSubPage
+                        activeCharOffset = 0
+                        repository.saveEbookCharOffset(ebook.id, 0)
+                        onSelectChapter(targetIdx)
+                        return
+                    }
                     coroutineScope.launch {
+                        if (isSimpleSlide) {
+                            isCurlDragging = false
+                            slideProgressAnim.snapTo(0f)
+                            curlDirection = if (targetIdx >= currentChapterIndex) 1 else -1
+                            slideProgressAnim.animateTo(1f, tween(durationMillis = 250, easing = FastOutSlowInEasing))
+                            startAtLastSubPage = false
+                            pendingReturnSubPage = targetSubPage
+                            subPageIndex = targetSubPage
+                            activeCharOffset = 0
+                            repository.saveEbookCharOffset(ebook.id, 0)
+                            onSelectChapter(targetIdx)
+                            curlDirection = 0
+                            slideProgressAnim.snapTo(0f)
+                            return@launch
+                        }
                         val anchorY = 0.62f
                         curlAnchorYNorm = anchorY
                         isCurlDragging = false
@@ -3934,9 +4199,45 @@ fun EpubReaderScreen(
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = accentColor)
                     }
+                } else if (isContinuousScroll) {
+                    val nextChapterTitle = resolvedChapters.getOrNull(currentChapterIndex + 1)?.title
+                    ContinuousScrollChapterView(
+                        chapterTitle = currentChapter?.title ?: "",
+                        bodyText = currentChapter?.bodyText ?: "",
+                        scrollState = chapterScrollState,
+                        bgColor = bgColor,
+                        textColor = textColor,
+                        accentColor = accentColor,
+                        linkColor = linkColor,
+                        fontSizeSp = fontSizeSp,
+                        fontFamilyKey = fontFamilyKey,
+                        lineHeightMultiplier = lineHeightMultiplier,
+                        marginScale = marginScale,
+                        paragraphSpacingDp = paragraphSpacingDp,
+                        isJustified = isJustified,
+                        isDarkReader = isDarkReader,
+                        chapterHighlights = currentChapterHighlights,
+                        activeTtsSentence = activeTtsSentence,
+                        hasPrevChapter = currentChapterIndex > 0,
+                        hasNextChapter = currentChapterIndex + 1 < resolvedChapters.size,
+                        nextChapterTitle = nextChapterTitle,
+                        onToggleBars = {
+                            if (selectedPassageText != null) {
+                                selectedPassageText = null
+                            } else {
+                                scrollChromeBarsVisible = !scrollChromeBarsVisible
+                            }
+                        },
+                        onSelectPassage = { passage -> selectedPassageText = passage },
+                        onPrevChapter = { commitPrevPage() },
+                        onNextChapter = { commitNextPage() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(with(density) { canvasHeightPx.toDp() })
+                    )
                 } else {
                     val dualBitmaps = rememberDualSpreadCurlBitmaps(
-                        useDualSpread = useDualSpread,
+                        useDualSpread = useDualSpread && !isSimpleSlide,
                         currentBitmap = currentRenderedPage.bitmap,
                         nextBitmap = nextRenderedPage.bitmap,
                         prevBitmap = prevRenderedPage.bitmap
@@ -3949,11 +4250,11 @@ fun EpubReaderScreen(
                             .pointerInput(
                                 currentChapterIndex, subPageIndex, subPages.size,
                                 resolvedChapters.size, currentRenderedPage.hotspots,
-                                currentRenderedPage.paragraphs, edgeBrightnessEnabled, useDualSpread
+                                currentRenderedPage.paragraphs, edgeBrightnessEnabled, useDualSpread, isSimpleSlide
                             ) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
-                                    if (curlTipXAnim.isRunning || (curlDirection != 0 && !isCurlDragging)) {
+                                    if (curlTipXAnim.isRunning || slideProgressAnim.isRunning || (curlDirection != 0 && !isCurlDragging)) {
                                         return@awaitEachGesture
                                     }
                                     val downTimeMs = System.currentTimeMillis()
@@ -4013,32 +4314,44 @@ fun EpubReaderScreen(
                                             }
                                             1 -> if (canGoNext) {
                                                 change.consume()
-                                                val curXNorm = (change.position.x / w).coerceIn(-0.08f, 1.02f)
-                                                val dragDistNorm = (-totalDragX / w).coerceAtLeast(0f)
-                                                val grabMargin = (1f - startXNorm).coerceAtLeast(0f)
-                                                val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
-                                                val smoothFingerX = (curXNorm + grabMargin * (1f - blend)).coerceIn(0f, 0.998f)
-                                                lastSmoothFingerX = smoothFingerX
-                                                liveTipXNorm = if (useDualSpread) {
-                                                    smoothFingerX.coerceIn(0.004f, 0.996f)
+                                                if (isSimpleSlide) {
+                                                    val slideP = (-totalDragX / w).coerceIn(0f, 1f)
+                                                    liveSlideProgress = slideP
+                                                    lastSmoothFingerX = 1f - slideP
                                                 } else {
-                                                    (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
+                                                    val curXNorm = (change.position.x / w).coerceIn(-0.08f, 1.02f)
+                                                    val dragDistNorm = (-totalDragX / w).coerceAtLeast(0f)
+                                                    val grabMargin = (1f - startXNorm).coerceAtLeast(0f)
+                                                    val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
+                                                    val smoothFingerX = (curXNorm + grabMargin * (1f - blend)).coerceIn(0f, 0.998f)
+                                                    lastSmoothFingerX = smoothFingerX
+                                                    liveTipXNorm = if (useDualSpread) {
+                                                        smoothFingerX.coerceIn(0.004f, 0.996f)
+                                                    } else {
+                                                        (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
+                                                    }
+                                                    liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
                                                 }
-                                                liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
                                             }
                                             -1 -> if (canGoPrev) {
                                                 change.consume()
-                                                val curXNorm = (change.position.x / w).coerceIn(0f, 1.05f)
-                                                val dragDistNorm = (totalDragX / w).coerceAtLeast(0f)
-                                                val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
-                                                val smoothFingerX = (curXNorm - startXNorm * (1f - blend)).coerceIn(0.002f, 0.998f)
-                                                lastSmoothFingerX = smoothFingerX
-                                                liveTipXNorm = if (useDualSpread) {
-                                                    smoothFingerX.coerceIn(0.004f, 0.996f)
+                                                if (isSimpleSlide) {
+                                                    val slideP = (totalDragX / w).coerceIn(0f, 1f)
+                                                    liveSlideProgress = slideP
+                                                    lastSmoothFingerX = slideP
                                                 } else {
-                                                    (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
+                                                    val curXNorm = (change.position.x / w).coerceIn(0f, 1.05f)
+                                                    val dragDistNorm = (totalDragX / w).coerceAtLeast(0f)
+                                                    val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
+                                                    val smoothFingerX = (curXNorm - startXNorm * (1f - blend)).coerceIn(0.002f, 0.998f)
+                                                    lastSmoothFingerX = smoothFingerX
+                                                    liveTipXNorm = if (useDualSpread) {
+                                                        smoothFingerX.coerceIn(0.004f, 0.996f)
+                                                    } else {
+                                                        (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
+                                                    }
+                                                    liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
                                                 }
-                                                liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
                                             }
                                         }
                                     }
@@ -4087,63 +4400,93 @@ fun EpubReaderScreen(
                                             selectedPassageText = tappedPara.text
                                         }
                                     } else if (gestureMode == 1 || gestureMode == -1) {
-                                        val releaseX = liveTipXNorm
-                                        val releaseY = liveTipYNorm
-                                        val anchorY = curlAnchorYNorm
                                         val activeMode = gestureMode
                                         val finalSmoothX = lastSmoothFingerX
                                         val finalVelocity = emaDx
-                                        coroutineScope.launch {
-                                            curlTipXAnim.snapTo(releaseX)
-                                            curlTipYAnim.snapTo(releaseY)
-                                            isCurlDragging = false
-                                            if (activeMode == 1) {
-                                                val progressFrac = 1f - finalSmoothX
-                                                val shouldComplete = canGoNext && when {
-                                                    finalVelocity < -6.5f -> true
-                                                    finalVelocity > 6.5f -> false
-                                                    else -> progressFrac > 0.30f
-                                                }
-                                                val targetX = if (shouldComplete) {
-                                                    if (useDualSpread) 0f else -1.24f
+                                        if (isSimpleSlide) {
+                                            val releaseSlide = liveSlideProgress
+                                            coroutineScope.launch {
+                                                slideProgressAnim.snapTo(releaseSlide)
+                                                isCurlDragging = false
+                                                val shouldComplete = if (activeMode == 1) {
+                                                    canGoNext && when {
+                                                        finalVelocity < -6.5f -> true
+                                                        finalVelocity > 6.5f -> false
+                                                        else -> releaseSlide > 0.28f
+                                                    }
                                                 } else {
-                                                    1f
+                                                    canGoPrev && when {
+                                                        finalVelocity > 6.5f -> true
+                                                        finalVelocity < -6.5f -> false
+                                                        else -> releaseSlide > 0.28f
+                                                    }
                                                 }
-                                                val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
-                                                val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
-                                                val yJob = launch {
-                                                    curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
-                                                }
-                                                curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
-                                                yJob.cancel()
+                                                val targetSlide = if (shouldComplete) 1f else 0f
+                                                val remaining = abs(targetSlide - releaseSlide).coerceIn(0f, 1f)
+                                                val durationMs = (140 + (remaining * 160f)).toInt().coerceIn(130, 280)
+                                                slideProgressAnim.animateTo(targetSlide, tween(durationMs, easing = FastOutSlowInEasing))
                                                 if (shouldComplete) {
-                                                    commitNextPage()
+                                                    if (activeMode == 1) commitNextPage() else commitPrevPage()
                                                 }
-                                            } else {
-                                                val progressFrac = finalSmoothX
-                                                val shouldComplete = canGoPrev && when {
-                                                    finalVelocity > 6.5f -> true
-                                                    finalVelocity < -6.5f -> false
-                                                    else -> progressFrac > 0.30f
-                                                }
-                                                val targetX = if (shouldComplete) {
-                                                    1f
-                                                } else {
-                                                    if (useDualSpread) 0f else -1.24f
-                                                }
-                                                val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
-                                                val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
-                                                val yJob = launch {
-                                                    curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
-                                                }
-                                                curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
-                                                yJob.cancel()
-                                                if (shouldComplete) {
-                                                    commitPrevPage()
-                                                }
+                                                curlDirection = 0
+                                                slideProgressAnim.snapTo(0f)
                                             }
-                                            curlDirection = 0
-                                            curlTipXAnim.snapTo(1f)
+                                        } else {
+                                            val releaseX = liveTipXNorm
+                                            val releaseY = liveTipYNorm
+                                            val anchorY = curlAnchorYNorm
+                                            coroutineScope.launch {
+                                                curlTipXAnim.snapTo(releaseX)
+                                                curlTipYAnim.snapTo(releaseY)
+                                                isCurlDragging = false
+                                                if (activeMode == 1) {
+                                                    val progressFrac = 1f - finalSmoothX
+                                                    val shouldComplete = canGoNext && when {
+                                                        finalVelocity < -6.5f -> true
+                                                        finalVelocity > 6.5f -> false
+                                                        else -> progressFrac > 0.30f
+                                                    }
+                                                    val targetX = if (shouldComplete) {
+                                                        if (useDualSpread) 0f else -1.24f
+                                                    } else {
+                                                        1f
+                                                    }
+                                                    val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
+                                                    val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
+                                                    val yJob = launch {
+                                                        curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
+                                                    }
+                                                    curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
+                                                    yJob.cancel()
+                                                    if (shouldComplete) {
+                                                        commitNextPage()
+                                                    }
+                                                } else {
+                                                    val progressFrac = finalSmoothX
+                                                    val shouldComplete = canGoPrev && when {
+                                                        finalVelocity > 6.5f -> true
+                                                        finalVelocity < -6.5f -> false
+                                                        else -> progressFrac > 0.30f
+                                                    }
+                                                    val targetX = if (shouldComplete) {
+                                                        1f
+                                                    } else {
+                                                        if (useDualSpread) 0f else -1.24f
+                                                    }
+                                                    val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
+                                                    val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
+                                                    val yJob = launch {
+                                                        curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
+                                                    }
+                                                    curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
+                                                    yJob.cancel()
+                                                    if (shouldComplete) {
+                                                        commitPrevPage()
+                                                    }
+                                                }
+                                                curlDirection = 0
+                                                curlTipXAnim.snapTo(1f)
+                                            }
                                         }
                                     }
                                 }
@@ -4153,17 +4496,33 @@ fun EpubReaderScreen(
                         val activeTipXNorm = if (isCurlDragging) liveTipXNorm else curlTipXAnim.value
                         val activeTipYNorm = if (isCurlDragging) liveTipYNorm else curlTipYAnim.value
                         val activeAnchorYNorm = curlAnchorYNorm
+                        val activeSlideProgress = if (isCurlDragging) liveSlideProgress else slideProgressAnim.value
 
                         drawIntoCanvas { composeCanvas ->
                             val native = composeCanvas.nativeCanvas
                             val w = size.width
                             val h = size.height
 
-                            when (dir) {
-                                0 -> {
+                            when {
+                                dir == 0 -> {
                                     native.drawBitmap(currentRenderedPage.bitmap, 0f, 0f, curlBuffers.bitmapPaint)
                                 }
-                                1 -> {
+                                isSimpleSlide -> {
+                                    val neighborBmp = if (dir == 1) nextRenderedPage.bitmap else prevRenderedPage.bitmap
+                                    drawSimpleSlideTransition(
+                                        nativeCanvas = native,
+                                        currentBitmap = currentRenderedPage.bitmap,
+                                        neighborBitmap = neighborBmp,
+                                        width = w,
+                                        height = h,
+                                        direction = dir,
+                                        progress = activeSlideProgress,
+                                        isDarkReader = isDarkReader,
+                                        paint = curlBuffers.bitmapPaint,
+                                        shadowPaint = curlBuffers.shadePaint
+                                    )
+                                }
+                                dir == 1 -> {
                                     if (useDualSpread && dualBitmaps != null) {
                                         drawDualSpreadBase(
                                             nativeCanvas = native,
@@ -4722,50 +5081,86 @@ fun EpubReaderScreen(
                     }
                 }
 
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(bottomBarHeightDp)
-                        .background(bgColor),
-                    verticalArrangement = Arrangement.Center
+                val bookReadingProgress = remember(resolvedChapters, currentChapterIndex, activeCharOffset) {
+                    calculateBookReadingProgress(resolvedChapters, currentChapterIndex, activeCharOffset)
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showTopAndBottomBars,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(180)),
+                    modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
-                    HorizontalDivider(color = accentColor.copy(alpha = 0.14f))
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .height(bottomBarHeightDp)
+                            .background(bgColor),
+                        verticalArrangement = Arrangement.Center
                     ) {
-                        TextButton(
-                            onClick = { animatePageTurnBackward() },
-                            enabled = canGoPrev,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        HorizontalDivider(color = accentColor.copy(alpha = 0.14f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = null, tint = if (canGoPrev) accentColor else textColor.copy(alpha = 0.3f))
-                            Text("Prev", color = if (canGoPrev) accentColor else textColor.copy(alpha = 0.3f))
-                        }
+                            TextButton(
+                                onClick = { animatePageTurnBackward() },
+                                enabled = canGoPrev,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Default.ChevronLeft, contentDescription = null, tint = if (canGoPrev) accentColor else textColor.copy(alpha = 0.3f))
+                                Text("Prev", color = if (canGoPrev) accentColor else textColor.copy(alpha = 0.3f))
+                            }
 
-                        val pct = if (resolvedChapters.isNotEmpty()) {
-                            (((currentChapterIndex + 1).toFloat() / resolvedChapters.size) * 100).toInt().coerceIn(1, 100)
-                        } else 0
+                            val fallbackPct = if (resolvedChapters.isNotEmpty()) {
+                                (((currentChapterIndex + 1).toFloat() / resolvedChapters.size) * 100).toInt().coerceIn(1, 100)
+                            } else 0
 
-                        Text(
-                            text = "$currentFooter ($pct%)",
-                            fontSize = 11.5.sp,
-                            color = textColor.copy(alpha = 0.78f),
-                            maxLines = 1,
-                            modifier = Modifier.clickable { showTocDialog = true }
-                        )
+                            val footerLabel = buildEbookFooterLabel(
+                                footerMode = footerMode,
+                                isVisualPageMode = isVisualPageMode,
+                                pagesLeftLabel = currentFooter,
+                                progress = bookReadingProgress,
+                                charsPerMinute = readingPaceState.charsPerMinute,
+                                fallbackChapterPercent = fallbackPct
+                            )
 
-                        TextButton(
-                            onClick = { animatePageTurnForward() },
-                            enabled = canGoNext,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text("Next", color = if (canGoNext) accentColor else textColor.copy(alpha = 0.3f))
-                            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = if (canGoNext) accentColor else textColor.copy(alpha = 0.3f))
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clickable {
+                                        if (isVisualPageMode) {
+                                            showTocDialog = true
+                                        } else {
+                                            val nextMode = nextEbookFooterMode(footerMode)
+                                            footerMode = nextMode
+                                            prefs.edit().putString(PREF_EBOOK_FOOTER_MODE, nextMode).apply()
+                                        }
+                                    }
+                                    .testTag("ebook_footer_mode_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = footerLabel,
+                                    fontSize = 11.5.sp,
+                                    color = textColor.copy(alpha = 0.80f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            TextButton(
+                                onClick = { animatePageTurnForward() },
+                                enabled = canGoNext,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Next", color = if (canGoNext) accentColor else textColor.copy(alpha = 0.3f))
+                                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = if (canGoNext) accentColor else textColor.copy(alpha = 0.3f))
+                            }
                         }
                     }
                 }
@@ -5296,6 +5691,70 @@ fun EpubReaderScreen(
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("A+", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "READING MODE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val readingModes = listOf(
+                            Triple(READING_MODE_PAGE_CURL, "Page Curl", Icons.Default.AutoStories),
+                            Triple(READING_MODE_SIMPLE_SLIDE, "Simple Slide", Icons.Default.Swipe),
+                            Triple(READING_MODE_CONTINUOUS_SCROLL, "Continuous Scroll", Icons.Default.SwapVert)
+                        )
+                        readingModes.forEach { (modeKey, modeLabel, modeIcon) ->
+                            val isSelected = readingMode == modeKey
+                            Surface(
+                                color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 60.dp)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Gray.copy(alpha = 0.28f),
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable {
+                                        readingMode = modeKey
+                                        prefs.edit().putString(PREF_EBOOK_READING_MODE, modeKey).apply()
+                                    }
+                                    .testTag("reading_mode_${modeKey.lowercase()}")
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(
+                                        imageVector = modeIcon,
+                                        contentDescription = null,
+                                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = modeLabel,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        lineHeight = 13.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 

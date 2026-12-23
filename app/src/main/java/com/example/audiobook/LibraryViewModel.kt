@@ -11,8 +11,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.max
@@ -128,6 +131,12 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     var isEbookReaderFullScreen by mutableStateOf(false)
 
     var keepScreenAwake by mutableStateOf(repository.getPreferences().getBoolean("keep_screen_awake", true))
+    var volumeKeyPageTurnEnabled by mutableStateOf(repository.getPreferences().getBoolean(PREF_VOLUME_KEY_PAGE_TURN, false))
+        private set
+    var isEbookReaderActive by mutableStateOf(false)
+    var isEbookTtsPlaying by mutableStateOf(false)
+    private val _volumeKeyPageTurnEvents = MutableSharedFlow<Int>(extraBufferCapacity = 8)
+    val volumeKeyPageTurnEvents: SharedFlow<Int> = _volumeKeyPageTurnEvents.asSharedFlow()
 
     var ebookFontSizeSp by mutableFloatStateOf(repository.getPreferences().getFloat("ebook_font_sp", 18f))
     var ebookReaderTheme by mutableStateOf(repository.getPreferences().getString("ebook_reader_theme", "SEPIA") ?: "SEPIA")
@@ -256,6 +265,15 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     fun setKeepScreenAwakeEnabled(enabled: Boolean) {
         keepScreenAwake = enabled
         repository.getPreferences().edit().putBoolean("keep_screen_awake", enabled).apply()
+    }
+
+    fun updateVolumeKeyPageTurnEnabled(enabled: Boolean) {
+        volumeKeyPageTurnEnabled = enabled
+        repository.getPreferences().edit().putBoolean(PREF_VOLUME_KEY_PAGE_TURN, enabled).apply()
+    }
+
+    fun emitVolumeKeyPageTurn(direction: Int) {
+        _volumeKeyPageTurnEvents.tryEmit(direction)
     }
 
     fun updateSmartShelfFilter(filterKey: String) {

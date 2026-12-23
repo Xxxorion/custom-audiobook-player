@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -347,6 +349,30 @@ class PlayerBinder(
 class MainActivity : ComponentActivity() {
     private lateinit var repository: AudiobookRepository
     private lateinit var libraryViewModel: LibraryViewModel
+    private var activeMediaController: Player? = null
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if (::libraryViewModel.isInitialized) {
+                val audiobookPlaying = libraryViewModel.isPlaying || (activeMediaController?.isPlaying == true)
+                val shouldIntercept = shouldInterceptVolumeKeyForEbook(
+                    settingEnabled = libraryViewModel.volumeKeyPageTurnEnabled,
+                    isEbookReaderActive = libraryViewModel.isEbookReaderActive,
+                    isAudiobookPlaying = audiobookPlaying,
+                    isEbookTtsPlaying = libraryViewModel.isEbookTtsPlaying
+                )
+                if (shouldIntercept) {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        val direction = if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1
+                        libraryViewModel.emitVolumeKeyPageTurn(direction)
+                    }
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -363,12 +389,17 @@ class MainActivity : ComponentActivity() {
                 val controllerFuture = MediaController.Builder(appCtx, sessionToken).buildAsync()
                 controllerFuture.addListener({
                     try {
-                        controller = controllerFuture.get()
+                        val connected = controllerFuture.get()
+                        controller = connected
+                        activeMediaController = connected
                     } catch (t: Throwable) {
                         Log.e(TAG, "Failed connecting MediaController", t)
                     }
                 }, ContextCompat.getMainExecutor(appCtx))
-                onDispose { MediaController.releaseFuture(controllerFuture) }
+                onDispose {
+                    activeMediaController = null
+                    MediaController.releaseFuture(controllerFuture)
+                }
             }
 
             var isDarkTheme by remember {
@@ -1484,7 +1515,10 @@ fun FablewoodAudiobookApp(
                         onSelectChapter = { idx -> viewModel.goToEbookChapter(idx) },
                         onUpdateFontSize = { sp -> viewModel.updateEbookFontSize(sp) },
                         onUpdateTheme = { th -> viewModel.updateEbookReaderTheme(th) },
-                        onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = true) }
+                        onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = true) },
+                        volumeKeyPageTurnEvents = viewModel.volumeKeyPageTurnEvents,
+                        onReaderActiveChanged = { active -> viewModel.isEbookReaderActive = active },
+                        onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing }
                     )
                 }
 
@@ -1520,7 +1554,10 @@ fun FablewoodAudiobookApp(
                                         onSelectChapter = { idx -> viewModel.goToEbookChapter(idx) },
                                         onUpdateFontSize = { sp -> viewModel.updateEbookFontSize(sp) },
                                         onUpdateTheme = { th -> viewModel.updateEbookReaderTheme(th) },
-                                        onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = false) }
+                                        onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = false) },
+                                        volumeKeyPageTurnEvents = viewModel.volumeKeyPageTurnEvents,
+                                        onReaderActiveChanged = { active -> viewModel.isEbookReaderActive = active },
+                                        onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing }
                                     )
                                 } else {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2617,6 +2654,26 @@ fun FablewoodAudiobookApp(
                         Switch(
                             checked = viewModel.keepScreenAwake,
                             onCheckedChange = { viewModel.setKeepScreenAwakeEnabled(it) }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Volume-key page turning", fontWeight = FontWeight.Bold)
+                            Text(
+                                "Use Volume Down for next page and Volume Up for previous page while reading eBooks",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = viewModel.volumeKeyPageTurnEnabled,
+                            onCheckedChange = { viewModel.updateVolumeKeyPageTurnEnabled(it) },
+                            modifier = Modifier.testTag("volume_key_page_turn_switch")
                         )
                     }
 
