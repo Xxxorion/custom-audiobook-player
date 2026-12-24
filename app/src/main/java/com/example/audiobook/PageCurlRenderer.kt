@@ -12,17 +12,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cbrt
 import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.sin
 
 /**
  * Reusable geometry buffers for zero-allocation 60/120Hz page curl rendering.
  */
 internal class CurlMeshBuffers(
-    val meshW: Int = 36,
-    val meshH: Int = 26
+    val meshW: Int = 44,
+    val meshH: Int = 32
 ) {
     val vertCount: Int = (meshW + 1) * (meshH + 1)
     val frontVerts: FloatArray = FloatArray(vertCount * 2)
@@ -39,7 +42,7 @@ internal class CurlMeshBuffers(
     }
     val edgeStrokePaint: AndroidPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         style = AndroidPaint.Style.STROKE
-        strokeWidth = 1.4f
+        strokeWidth = 1.35f
     }
     val shadePaint: AndroidPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         style = AndroidPaint.Style.FILL
@@ -52,6 +55,197 @@ internal class CurlMeshBuffers(
     // Reusable scratch lists for Sutherland-Hodgman polygon clipping
     val polyInput: ArrayList<Pair<Float, Float>> = ArrayList(8)
     val polyOutput: ArrayList<Pair<Float, Float>> = ArrayList(8)
+}
+
+/**
+ * Solved cylindrical page-curl parameters in leaf-local coordinates [0..leafWidth, 0..height].
+ * Exposed as an internal pure data class so the spine-binding invariant and vertical bend
+ * responsiveness are directly unit-testable on JVM.
+ */
+internal data class SolvedCurlGeometry(
+    val isFlatFront: Boolean,
+    val isFlatBack: Boolean,
+    val progress: Float,
+    val radius: Float,
+    val angleRad: Float,
+    val angleDeg: Float,
+    val nx: Float,
+    val ny: Float,
+    val tx: Float,
+    val ty: Float,
+    val p0x: Float,
+    val p0y: Float
+) {
+    fun signedDist(x: Float, y: Float): Float = (x - p0x) * nx + (y - p0y) * ny
+}
+
+/**
+ * Pure closed-form solver for Apple Books-style cylindrical page curl physics.
+ *
+ * Guarantees:
+ * 1. **Zero spine ripping (dual-spread)**: For every possible finger position (tipX, tipY),
+ *    every point along the center spine x = 0, y in [0, height] satisfies signedDist(0, y) <= 0,
+ *    keeping the center fold permanently connected from top to bottom.
+ * 2. **Live vertical finger bending**: Moving the finger up and down along the right edge
+ *    smoothly rotates the curl axis from bottom-corner lift (ny > 0) through vertical (ny = 0)
+ *    to top-corner lift (ny < 0) without freezing or fighting the initial grab Y.
+ */
+internal fun solvePageCurlGeometry(
+    leafOffsetX: Float,
+    leafWidth: Float,
+    height: Float,
+    tipX: Float,
+    tipY: Float,
+    anchorY: Float,
+    isDualSpread: Boolean
+): SolvedCurlGeometry {
+    if (leafWidth <= 1f || height <= 1f) {
+        return SolvedCurlGeometry(
+            isFlatFront = true, isFlatBack = false, progress = 0f, radius = 0f,
+            angleRad = 0f, angleDeg = 0f, nx = 1f, ny = 0f, tx = 0f, ty = 1f, p0x = leafWidth, p0y = height * 0.5f
+        )
+    }
+
+    val fx = tipX - leafOffsetX
+    val ax = leafWidth
+    val clampedTipY = tipY.coerceIn(height * 0.03f, height * 0.97f)
+    val dxRaw = ax - fx
+
+    if (dxRaw <= 0.75f) {
+        return SolvedCurlGeometry(
+            isFlatFront = true, isFlatBack = false, progress = 0f, radius = 0f,
+            angleRad = 0f, angleDeg = 0f, nx = 1f, ny = 0f, tx = 0f, ty = 1f, p0x = leafWidth, p0y = clampedTipY
+        )
+    }
+
+    val progress = (dxRaw / (2f * leafWidth)).coerceIn(0f, 1.15f)
+
+    if (isDualSpread && progress >= 0.996f) {
+        return SolvedCurlGeometry(
+            isFlatFront = false, isFlatBack = true, progress = 1f, radius = 0f,
+            angleRad = 0f, angleDeg = 0f, nx = 1f, ny = 0f, tx = 0f, ty = 1f, p0x = 0f, p0y = height * 0.5f
+        )
+    }
+
+    // Smooth cubic ramps for cylinder radius at lift-off and settle-down
+    val startLinear = (dxRaw / (leafWidth * 0.24f)).coerceIn(0f, 1f)
+    val startRamp = 0.22f + 0.78f * (startLinear * startLinear * (3f - 2f * startLinear))
+
+    val endRamp = if (isDualSpread) {
+        val t = ((1f - progress.coerceIn(0f, 1f)) / 0.24f).coerceIn(0f, 1f)
+        val smooth = t * t * (3f - 2f * t)
+        smooth.coerceAtLeast(0.002f)
+    } else {
+        val tail = ((progress - 0.85f).coerceAtLeast(0f) / 0.30f).coerceIn(0f, 1f)
+        (1f - 0.35f * tail).coerceIn(0.65f, 1f)
+    }
+
+    val radius = (leafWidth * 0.118f * startRamp * endRamp)
+        .coerceAtLeast(if (isDualSpread) 0.5f else 9.5f)
+    val piF = PI.toFloat()
+    val piR = piF * radius
+
+    // Live vertical contact point tracks finger Y so sliding up/down bends the page naturally
+    val ay = clampedTipY
+
+    // Normalized vertical finger position in [-1, +1]:
+    //   +1 (bottom-right) -> positive angle (ny > 0, bottom-right corner lifts up-and-left)
+    //    0 (middle-right) -> 0 angle (vertical peel)
+    //   -1 (top-right)    -> negative angle (ny < 0, top-right corner lifts down-and-left)
+    val vPos = ((clampedTipY - height * 0.5f) / (height * 0.5f)).coerceIn(-1f, 1f)
+    // Gentle non-linear boost near center so small up/down finger slides feel immediately tactile
+    val vSmooth = (vPos * (1.18f - 0.18f * abs(vPos))).coerceIn(-1f, 1f)
+
+    // Subtle secondary diagonal pull if the user drags sharply vertically away from anchorY
+    val dragPullNorm = ((anchorY.coerceIn(0f, height) - clampedTipY) / (height * 0.85f)).coerceIn(-0.35f, 0.35f)
+    // Blend favors live finger Y strongly (so sliding up/down along the right edge always bends toward finger)
+    val bendSignal = (vSmooth * 0.90f + dragPullNorm * 0.15f * (1f - abs(vPos) * 0.6f)).coerceIn(-1f, 1f)
+
+    val maxBaseAngleRad = Math.toRadians(38.0).toFloat()
+    val singlePageTaper = if (isDualSpread) {
+        1f
+    } else {
+        if (progress <= 0.82f) 1f else (1f - ((progress - 0.82f) / 0.28f).coerceIn(0f, 1f))
+    }
+    var desiredAngleRad = bendSignal * maxBaseAngleRad * singlePageTaper
+
+    // Closed-form Zero-Rip Spine Hinge Constraint for dual-spread open book:
+    // Ensures neither spine corner (0, 0) nor (0, height) ever crosses onto the curling side (d > 0).
+    // As the user drags across the spine onto the left page, the curl pivots smoothly around the taut
+    // spine corner and straightens gently to 0 deg at the left edge with zero jump or tear.
+    if (isDualSpread && abs(desiredAngleRad) > 1e-4f) {
+        val hPivot = if (desiredAngleRad >= 0f) (height - ay) else ay
+        val dA0 = solveCylinderTangentDistance(dxRaw.coerceAtLeast(0.5f), radius, piR)
+        val rh = hypot(leafWidth.toDouble(), hPivot.toDouble()).toFloat().coerceAtLeast(1f)
+        val phi = atan2(hPivot, leafWidth)
+        val ratio = (dA0 / rh).coerceIn(-1f, 1f)
+        val maxSpineAngle = if (dA0 >= leafWidth) {
+            0f
+        } else {
+            (acos(ratio.toDouble()).toFloat() - phi).coerceAtLeast(0f)
+        }
+        desiredAngleRad = desiredAngleRad.coerceIn(-maxSpineAngle, maxSpineAngle)
+    }
+
+    val angleRad = desiredAngleRad
+    val angleDeg = Math.toDegrees(angleRad.toDouble()).toFloat()
+    val nx = cos(angleRad)
+    val ny = sin(angleRad)
+    val tx = -ny
+    val ty = nx
+
+    // Exact cylinder-pinning distance from contact point A = (ax, ay) to curl tangent line P0
+    val distAF = ((ax - fx) * nx).coerceAtLeast(0.5f)
+    val dA = solveCylinderTangentDistance(distAF, radius, piR)
+
+    val rawP0x = ax - dA * nx
+    val rawP0y = ay - dA * ny
+    val cRaw = rawP0x * nx + rawP0y * ny
+
+    // Hard mathematical invariant for dual-spread:
+    // c >= max(0, height * ny) guarantees signedDist(0, y) = y * ny - c <= 0 for ALL y in [0, height].
+    val (p0x, p0y) = if (isDualSpread) {
+        val cMin = max(0f, height * ny)
+        if (cRaw < cMin) {
+            val shift = cMin - cRaw
+            (rawP0x + shift * nx) to (rawP0y + shift * ny)
+        } else {
+            rawP0x to rawP0y
+        }
+    } else {
+        rawP0x to rawP0y
+    }
+
+    return SolvedCurlGeometry(
+        isFlatFront = false,
+        isFlatBack = false,
+        progress = progress,
+        radius = radius,
+        angleRad = angleRad,
+        angleDeg = angleDeg,
+        nx = nx,
+        ny = ny,
+        tx = tx,
+        ty = ty,
+        p0x = p0x,
+        p0y = p0y
+    )
+}
+
+private fun solveCylinderTangentDistance(distAF: Float, radius: Float, piR: Float): Float {
+    val piF = PI.toFloat()
+    return if (distAF >= piR || radius < 1.0f) {
+        (distAF + piR) * 0.5f
+    } else {
+        val target = (distAF / radius).coerceIn(0.001f, piF)
+        var alpha = cbrt(6.0 * target.toDouble()).toFloat().coerceIn(0.05f, piF)
+        repeat(4) {
+            val fVal = alpha - sin(alpha) - target
+            val fPrime = (1f - cos(alpha)).coerceAtLeast(0.001f)
+            alpha = (alpha - fVal / fPrime).coerceIn(0.01f, piF)
+        }
+        alpha * radius
+    }
 }
 
 /**
@@ -113,13 +307,6 @@ internal fun rememberDualSpreadCurlBitmaps(
 
 /**
  * Draws an Apple Books-style interactive 2D/3D finger-tracking cylindrical page curl.
- *
- * Coordinate contract:
- * - [tipX] is the virtual finger X in full canvas coordinates:
- *   - Single page: 1.0 * width (flat) down to -1.18 * width (completely off left edge).
- *   - Dual spread: 1.0 * width (flat on right half) down to 0f (flat on left half).
- * - [tipY] is the live finger Y in [0, height].
- * - [anchorY] is the Y coordinate where the user initially grabbed the page edge.
  */
 internal fun drawAppleBooksPageCurl(
     nativeCanvas: AndroidCanvas,
@@ -138,21 +325,22 @@ internal fun drawAppleBooksPageCurl(
 ) {
     if (leafWidth <= 1f || height <= 1f) return
 
-    val fx = tipX - leafOffsetX
-    val ax = leafWidth
-    val ay = anchorY.coerceIn(height * 0.04f, height * 0.96f)
-    val clampedTipY = tipY.coerceIn(height * 0.02f, height * 0.98f)
+    val geom = solvePageCurlGeometry(
+        leafOffsetX = leafOffsetX,
+        leafWidth = leafWidth,
+        height = height,
+        tipX = tipX,
+        tipY = tipY,
+        anchorY = anchorY,
+        isDualSpread = isDualSpread
+    )
 
-    val dxRaw = ax - fx
-    if (dxRaw <= 0.75f) {
+    if (geom.isFlatFront) {
         nativeCanvas.drawBitmap(frontLeafBitmap, leafOffsetX, 0f, buffers.bitmapPaint)
         return
     }
 
-    val progress = (dxRaw / (2f * leafWidth)).coerceIn(0f, 1.15f)
-
-    // In dual-spread mode, once the leaf has completed its 180° flip onto the left page, draw crisp flat back leaf.
-    if (isDualSpread && progress >= 0.996f && backLeafBitmap != null) {
+    if (geom.isFlatBack && backLeafBitmap != null) {
         nativeCanvas.save()
         nativeCanvas.scale(-1f, 1f, leafWidth * 0.5f, height * 0.5f)
         nativeCanvas.drawBitmap(backLeafBitmap, 0f, 0f, buffers.bitmapPaint)
@@ -160,68 +348,20 @@ internal fun drawAppleBooksPageCurl(
         return
     }
 
-    // Dynamic curl cylinder radius: sleek Apple Books proportions, ramping smoothly at start & end
-    val startRamp = (dxRaw / (leafWidth * 0.26f)).coerceIn(0.18f, 1f)
-    val endRamp = if (isDualSpread) {
-        ((1f - progress.coerceIn(0f, 1f)) / 0.16f).coerceIn(0.002f, 1f)
-    } else {
-        (1f - ((progress - 0.85f).coerceAtLeast(0f) * 0.45f)).coerceIn(0.65f, 1f)
-    }
-    val radius = (leafWidth * 0.125f * startRamp * endRamp)
-        .coerceAtLeast(if (isDualSpread) 0.6f else 10f)
+    val radius = geom.radius
+    val progress = geom.progress
+    val angleDeg = geom.angleDeg
+    val nx = geom.nx
+    val ny = geom.ny
+    val tx = geom.tx
+    val ty = geom.ty
+    val p0x = geom.p0x
+    val p0y = geom.p0y
+
     val halfPi = (PI * 0.5).toFloat()
     val piF = PI.toFloat()
     val halfPiR = halfPi * radius
     val piR = piF * radius
-
-    // Compute finger-driven oblique curl axis normal N = (nx, ny)
-    val vx = dxRaw.coerceAtLeast(1f)
-    val vyFinger = ay - clampedTipY
-    // Subtle organic corner lift when dragging horizontally near the top or bottom edge
-    val cornerBias = (ay - height * 0.5f) * 0.13f * (1f - progress.coerceIn(0f, 1f))
-    val vy = vyFinger + cornerBias
-
-    val rawAngle = atan2(vy, vx)
-    val angleTaper = if (isDualSpread) {
-        // Straighten smoothly onto the center spine before landing flat on the left page
-        (1f - ((progress.coerceIn(0f, 1f) - 0.55f) / 0.40f).coerceIn(0f, 1f))
-    } else {
-        // Stay lively across the screen for both forward & backward drags, then straighten cleanly off-edge
-        if (progress <= 0.92f) {
-            (1f - progress * 0.30f).coerceIn(0.65f, 1f)
-        } else {
-            (0.72f * (1f - ((progress - 0.92f) / 0.16f).coerceIn(0f, 1f)))
-        }
-    }
-    val maxAngleRad = Math.toRadians(43.0).toFloat() * angleTaper
-    val angleRad = rawAngle.coerceIn(-maxAngleRad, maxAngleRad)
-    val angleDeg = Math.toDegrees(angleRad.toDouble()).toFloat()
-
-    val nx = cos(angleRad)
-    val ny = sin(angleRad)
-    val tx = -ny
-    val ty = nx
-
-    // Exact cylinder-pinning distance from anchor A to curl tangent line P0
-    val distAF = ((ax - fx) * nx + (ay - clampedTipY) * ny).coerceAtLeast(0.5f)
-    val dA = if (distAF >= piR || radius < 1.2f) {
-        (distAF + piR) * 0.5f
-    } else {
-        // Solve alpha - sin(alpha) = distAF / R via 4 Newton-Raphson iterations
-        val target = (distAF / radius).coerceIn(0.001f, piF)
-        var alpha = cbrt(6.0 * target.toDouble()).toFloat().coerceIn(0.05f, piF)
-        repeat(4) {
-            val fVal = alpha - sin(alpha) - target
-            val fPrime = (1f - cos(alpha)).coerceAtLeast(0.001f)
-            alpha = (alpha - fVal / fPrime).coerceIn(0.01f, piF)
-        }
-        alpha * radius
-    }
-
-    // Anchor curl line P0 in leaf-local coordinates (respecting center spine on dual spread)
-    val rawP0x = ax - dA * nx
-    val p0x = if (isDualSpread) rawP0x.coerceAtLeast(0f) else rawP0x
-    val p0y = ay - dA * ny
 
     fun signedDist(x: Float, y: Float): Float = (x - p0x) * nx + (y - p0y) * ny
 
@@ -229,7 +369,7 @@ internal fun drawAppleBooksPageCurl(
         val d = signedDist(x, y)
         if (d <= 0f) return x
         val t = (x - p0x) * tx + (y - p0y) * ty
-        val dScreen = if (radius < 1.0f) 0f else radius * sin((d / radius).coerceAtMost(halfPi))
+        val dScreen = if (radius < 0.8f) 0f else radius * sin((d / radius).coerceAtMost(halfPi))
         return p0x + t * tx + dScreen * nx
     }
 
@@ -237,14 +377,14 @@ internal fun drawAppleBooksPageCurl(
         val d = signedDist(x, y)
         if (d <= 0f) return y
         val t = (x - p0x) * tx + (y - p0y) * ty
-        val dScreen = if (radius < 1.0f) 0f else radius * sin((d / radius).coerceAtMost(halfPi))
+        val dScreen = if (radius < 0.8f) 0f else radius * sin((d / radius).coerceAtMost(halfPi))
         return p0y + t * ty + dScreen * ny
     }
 
     fun mapBackX(x: Float, y: Float): Float {
         val d = signedDist(x, y).coerceAtLeast(halfPiR)
         val t = (x - p0x) * tx + (y - p0y) * ty
-        val dScreen = if (d < piR && radius >= 1.0f) {
+        val dScreen = if (d < piR && radius >= 0.8f) {
             radius * sin(d / radius)
         } else {
             piR - d
@@ -255,7 +395,7 @@ internal fun drawAppleBooksPageCurl(
     fun mapBackY(x: Float, y: Float): Float {
         val d = signedDist(x, y).coerceAtLeast(halfPiR)
         val t = (x - p0x) * tx + (y - p0y) * ty
-        val dScreen = if (d < piR && radius >= 1.0f) {
+        val dScreen = if (d < piR && radius >= 0.8f) {
             radius * sin(d / radius)
         } else {
             piR - d
@@ -287,14 +427,14 @@ internal fun drawAppleBooksPageCurl(
                 frontVerts[vIdx * 2] = x0
                 frontVerts[vIdx * 2 + 1] = y0
             } else {
-                val fScreen = if (radius < 1.0f) 0f else radius * sin((d / radius).coerceAtMost(halfPi))
+                val fScreen = if (radius < 0.8f) 0f else radius * sin((d / radius).coerceAtMost(halfPi))
                 frontVerts[vIdx * 2] = p0x + t * tx + fScreen * nx
                 frontVerts[vIdx * 2 + 1] = p0y + t * ty + fScreen * ny
             }
 
             // Back vertex
             val dBack = d.coerceAtLeast(halfPiR)
-            val bScreen = if (dBack < piR && radius >= 1.0f) {
+            val bScreen = if (dBack < piR && radius >= 0.8f) {
                 radius * sin(dBack / radius)
             } else {
                 piR - dBack
@@ -342,6 +482,7 @@ internal fun drawAppleBooksPageCurl(
     )
 
     val diagSpan = (leafWidth + height) * 1.5f
+    val radiusFade = (radius / 16f).coerceIn(0f, 1f)
 
     nativeCanvas.save()
     nativeCanvas.translate(leafOffsetX, 0f)
@@ -349,21 +490,21 @@ internal fun drawAppleBooksPageCurl(
     // -------------------------------------------------------------------------
     // PASS 1: Angled Cast Shadow onto the Next Page underneath the curling lip
     // -------------------------------------------------------------------------
-    val underShadowWidth = (radius * 1.75f).coerceIn(18f, leafWidth * 0.30f)
-    val underShadowStrength = (sin(progress.coerceIn(0f, 1f) * PI).toFloat() * 0.65f + 0.35f)
+    val underShadowWidth = (radius * 1.75f).coerceIn(0f, leafWidth * 0.30f)
+    val underShadowStrength = ((sin(progress.coerceIn(0f, 1f) * PI).toFloat() * 0.65f + 0.35f) * radiusFade)
         .coerceIn(0f, 1f)
-    if (underShadowWidth > 2f && (hasFrontPixels || hasBackPixels)) {
+    if (underShadowWidth > 2f && underShadowStrength > 0.01f && (hasFrontPixels || hasBackPixels)) {
         nativeCanvas.save()
         nativeCanvas.clipRect(0f, 0f, leafWidth, height)
         nativeCanvas.translate(p0x, p0y)
         nativeCanvas.rotate(angleDeg)
 
-        val peakAlpha = ((if (isDarkReader) 0.58f else 0.38f) * underShadowStrength * 255f)
+        val peakAlpha = ((if (isDarkReader) 0.56f else 0.36f) * underShadowStrength * 255f)
             .toInt().coerceIn(0, 255)
         val midAlpha = (peakAlpha * 0.46f).toInt()
         val tailAlpha = (peakAlpha * 0.14f).toInt()
 
-        val shadowStart = radius - 3f
+        val shadowStart = (radius - 3f).coerceAtLeast(0f)
         val shadowEnd = radius + underShadowWidth
         buffers.shadePaint.shader = LinearGradient(
             shadowStart, 0f,
@@ -403,7 +544,7 @@ internal fun drawAppleBooksPageCurl(
             nativeCanvas.save()
             nativeCanvas.translate(p0x, p0y)
             nativeCanvas.rotate(angleDeg)
-            val frontDarkAlpha = if (isDarkReader) 0x42 else 0x26
+            val frontDarkAlpha = ((if (isDarkReader) 0x40 else 0x24) * radiusFade).toInt().coerceIn(0, 255)
             buffers.shadePaint.shader = LinearGradient(
                 0f, 0f,
                 radius, 0f,
@@ -424,24 +565,26 @@ internal fun drawAppleBooksPageCurl(
     // -------------------------------------------------------------------------
     // PASS 3: Soft Multi-Layer Drop Shadow cast by the Back Flap onto the page
     // -------------------------------------------------------------------------
-    if (hasBackPixels && backPolyCount >= 3 && radius >= 2f) {
-        val baseShadowDist = (radius * 0.42f).coerceIn(6f, 44f)
-        val shadowSteps = 3
-        for (step in shadowSteps downTo 1) {
-            val frac = step.toFloat() / shadowSteps.toFloat()
-            val offsetDist = baseShadowDist * frac
-            val ox = -nx * offsetDist
-            val oy = -ny * offsetDist + offsetDist * 0.22f
-            val layerAlpha = ((if (isDarkReader) 0.22f else 0.13f) * (1.25f - frac * 0.72f) * 255f)
-                .toInt().coerceIn(0, 255)
+    if (hasBackPixels && backPolyCount >= 3 && radius >= 1.5f) {
+        val baseShadowDist = (radius * 0.42f).coerceIn(0f, 40f)
+        if (baseShadowDist > 1f) {
+            val shadowSteps = 3
+            for (step in shadowSteps downTo 1) {
+                val frac = step.toFloat() / shadowSteps.toFloat()
+                val offsetDist = baseShadowDist * frac
+                val ox = -nx * offsetDist
+                val oy = -ny * offsetDist + offsetDist * 0.22f
+                val layerAlpha = ((if (isDarkReader) 0.22f else 0.13f) * radiusFade * (1.25f - frac * 0.72f) * 255f)
+                    .toInt().coerceIn(0, 255)
 
-            buffers.shadowMatrix.reset()
-            buffers.shadowMatrix.setTranslate(ox, oy)
-            buffers.shadowPath.set(backFlapPath)
-            buffers.shadowPath.transform(buffers.shadowMatrix)
+                buffers.shadowMatrix.reset()
+                buffers.shadowMatrix.setTranslate(ox, oy)
+                buffers.shadowPath.set(backFlapPath)
+                buffers.shadowPath.transform(buffers.shadowMatrix)
 
-            buffers.flapShadowPaint.color = AndroidColor.argb(layerAlpha, 0, 0, 0)
-            nativeCanvas.drawPath(buffers.shadowPath, buffers.flapShadowPaint)
+                buffers.flapShadowPaint.color = AndroidColor.argb(layerAlpha, 0, 0, 0)
+                nativeCanvas.drawPath(buffers.shadowPath, buffers.flapShadowPaint)
+            }
         }
     }
 
@@ -487,7 +630,7 @@ internal fun drawAppleBooksPageCurl(
         }
 
         // 4c. Cylindrical specular highlight & inner crease lighting aligned to the oblique curl axis
-        if (radius >= 2f) {
+        if (radius >= 1.5f) {
             nativeCanvas.save()
             nativeCanvas.translate(p0x, p0y)
             nativeCanvas.rotate(angleDeg)
@@ -495,10 +638,10 @@ internal fun drawAppleBooksPageCurl(
             val gradLeft = -radius * 0.85f
             val gradRight = radius + 1.5f
 
-            val lipDark = if (isDarkReader) 0x3A000000 else 0x24000000
-            val crestSheen = if (isDarkReader) 0x24FFFFFF else 0x56FFFFFF
-            val innerCrease = if (isDarkReader) 0x4C000000 else 0x2C000000
-            val flapAmbient = if (isDarkReader) 0x10000000 else 0x0A000000
+            val lipDark = AndroidColor.argb(((if (isDarkReader) 0x3A else 0x24) * radiusFade).toInt(), 0, 0, 0)
+            val crestSheen = AndroidColor.argb(((if (isDarkReader) 0x24 else 0x56) * radiusFade).toInt(), 255, 255, 255)
+            val innerCrease = AndroidColor.argb(((if (isDarkReader) 0x4A else 0x2A) * radiusFade).toInt(), 0, 0, 0)
+            val flapAmbient = AndroidColor.argb(((if (isDarkReader) 0x10 else 0x0A) * radiusFade).toInt(), 0, 0, 0)
 
             buffers.shadePaint.shader = LinearGradient(
                 gradLeft, 0f,
@@ -519,7 +662,12 @@ internal fun drawAppleBooksPageCurl(
         nativeCanvas.restore()
 
         // 4d. Subtle hairline edge around the curled sheet so paper-on-paper edges stay crisp
-        buffers.edgeStrokePaint.color = if (isDarkReader) 0x28FFFFFF else 0x1D000000
+        val edgeAlpha = ((if (isDarkReader) 0x28 else 0x1D) * radiusFade).toInt().coerceIn(0, 255)
+        buffers.edgeStrokePaint.color = if (isDarkReader) {
+            AndroidColor.argb(edgeAlpha, 255, 255, 255)
+        } else {
+            AndroidColor.argb(edgeAlpha, 0, 0, 0)
+        }
         nativeCanvas.drawPath(backFlapPath, buffers.edgeStrokePaint)
     }
 
@@ -586,7 +734,7 @@ private inline fun buildCurvedSilhouettePath(
         val da = signedDist(a.first, a.second)
         val db = signedDist(b.first, b.second)
         val crossesCurve = !((da <= curveRangeMin && db <= curveRangeMin) || (da >= curveRangeMax && db >= curveRangeMax))
-        val steps = if (crossesCurve) 8 else 1
+        val steps = if (crossesCurve) 14 else 1
 
         for (s in 0 until steps) {
             val frac = s.toFloat() / steps.toFloat()
@@ -614,7 +762,6 @@ private fun computeBackPaperColor(bgColorArgb: Int, isDarkReader: Boolean): Int 
     val g = AndroidColor.green(bgColorArgb)
     val b = AndroidColor.blue(bgColorArgb)
     return if (isDarkReader) {
-        // Gently elevate pure/near-black themes so the curled sheet reads clearly with 3D depth
         val lift = if (r + g + b < 40) 24 else 14
         AndroidColor.rgb(
             (r + lift).coerceAtMost(255),
@@ -622,7 +769,6 @@ private fun computeBackPaperColor(bgColorArgb: Int, isDarkReader: Boolean): Int 
             (b + lift + 2).coerceAtMost(255)
         )
     } else {
-        // Slightly warmer/shaded paper underside for light & sepia themes
         AndroidColor.rgb(
             (r * 0.965f).toInt().coerceIn(0, 255),
             (g * 0.958f).toInt().coerceIn(0, 255),
@@ -652,7 +798,7 @@ internal fun drawDualSpreadBase(
     buffers.shadePaint.shader = LinearGradient(
         spineLeft, 0f,
         spineRight, 0f,
-        intArrayOf(0x00000000, 0x38000000, 0x62000000, 0x38000000, 0x00000000),
+        intArrayOf(0x00000000, 0x32000000, 0x54000000, 0x32000000, 0x00000000),
         floatArrayOf(0f, 0.35f, 0.5f, 0.65f, 1f),
         Shader.TileMode.CLAMP
     )

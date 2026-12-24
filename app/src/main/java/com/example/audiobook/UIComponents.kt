@@ -3824,24 +3824,24 @@ fun EpubReaderScreen(
                         }
                         return
                     }
-                    val anchorY = tapYNorm.coerceIn(0.14f, 0.86f)
-                    val arcY = if (anchorY >= 0.5f) {
-                        (anchorY - 0.16f).coerceIn(0.16f, 0.84f)
+                    val startTapY = tapYNorm.coerceIn(0.12f, 0.88f)
+                    val midArcY = if (abs(startTapY - 0.5f) < 0.12f) {
+                        0.64f
                     } else {
-                        (anchorY + 0.16f).coerceIn(0.16f, 0.84f)
+                        startTapY
                     }
                     val endX = if (useDualSpread) 0f else -1.24f
                     coroutineScope.launch {
-                        curlAnchorYNorm = anchorY
+                        curlAnchorYNorm = startTapY
                         isCurlDragging = false
                         curlTipXAnim.snapTo(0.985f)
-                        curlTipYAnim.snapTo(anchorY)
+                        curlTipYAnim.snapTo(startTapY)
                         curlDirection = 1
                         val yJob = launch {
-                            curlTipYAnim.animateTo(arcY, tween(durationMillis = 200, easing = FastOutSlowInEasing))
-                            curlTipYAnim.animateTo(anchorY, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+                            curlTipYAnim.animateTo(midArcY, tween(durationMillis = 180, easing = FastOutSlowInEasing))
+                            curlTipYAnim.animateTo(0.50f, tween(durationMillis = 280, easing = FastOutSlowInEasing))
                         }
-                        curlTipXAnim.animateTo(endX, tween(durationMillis = 440, easing = FastOutSlowInEasing))
+                        curlTipXAnim.animateTo(endX, tween(durationMillis = 460, easing = FastOutSlowInEasing))
                         yJob.cancel()
                         commitNextPage()
                         curlDirection = 0
@@ -3867,24 +3867,24 @@ fun EpubReaderScreen(
                         }
                         return
                     }
-                    val anchorY = tapYNorm.coerceIn(0.14f, 0.86f)
-                    val arcY = if (anchorY >= 0.5f) {
-                        (anchorY - 0.15f).coerceIn(0.16f, 0.84f)
+                    val startTapY = tapYNorm.coerceIn(0.12f, 0.88f)
+                    val midArcY = if (abs(startTapY - 0.5f) < 0.12f) {
+                        0.64f
                     } else {
-                        (anchorY + 0.15f).coerceIn(0.16f, 0.84f)
+                        startTapY
                     }
                     val startX = if (useDualSpread) 0.01f else -1.16f
                     coroutineScope.launch {
-                        curlAnchorYNorm = anchorY
+                        curlAnchorYNorm = startTapY
                         isCurlDragging = false
                         curlTipXAnim.snapTo(startX)
-                        curlTipYAnim.snapTo(anchorY)
+                        curlTipYAnim.snapTo(0.50f)
                         curlDirection = -1
                         val yJob = launch {
-                            curlTipYAnim.animateTo(arcY, tween(durationMillis = 200, easing = FastOutSlowInEasing))
-                            curlTipYAnim.animateTo(anchorY, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+                            curlTipYAnim.animateTo(midArcY, tween(durationMillis = 200, easing = FastOutSlowInEasing))
+                            curlTipYAnim.animateTo(startTapY, tween(durationMillis = 260, easing = FastOutSlowInEasing))
                         }
-                        curlTipXAnim.animateTo(1f, tween(durationMillis = 440, easing = FastOutSlowInEasing))
+                        curlTipXAnim.animateTo(1f, tween(durationMillis = 460, easing = FastOutSlowInEasing))
                         yJob.cancel()
                         commitPrevPage()
                         curlDirection = 0
@@ -4392,6 +4392,9 @@ fun EpubReaderScreen(
                                     var gestureMode = 0
                                     var emaDx = 0f
                                     var lastSmoothFingerX = 1f
+                                    var hasSeededSmoothCurl = false
+                                    var smoothedTipX = 0.996f
+                                    var smoothedTipY = startYNorm
 
                                     while (true) {
                                         val event = awaitPointerEvent()
@@ -4408,10 +4411,16 @@ fun EpubReaderScreen(
                                         totalDragY += dy
 
                                         if (gestureMode == 0) {
+                                            val rightEdgeInteractive = !isSimpleSlide && startX >= w * 0.74f && canGoNext && abs(totalDragY) > 14f && totalDragX <= 6f
                                             if (edgeBrightnessEnabled && startX <= leftEdgeThresholdPx && abs(totalDragY) > 12f && abs(totalDragY) > abs(totalDragX) * 1.25f) {
                                                 gestureMode = 2
                                                 isDraggingBrightness = true
-                                            } else if (abs(totalDragX) > 8f && abs(totalDragX) > abs(totalDragY) * 0.55f) {
+                                            } else if (rightEdgeInteractive) {
+                                                curlAnchorYNorm = startYNorm
+                                                isCurlDragging = true
+                                                curlDirection = 1
+                                                gestureMode = 1
+                                            } else if (abs(totalDragX) > 7f && abs(totalDragX) > abs(totalDragY) * 0.45f) {
                                                 gestureMode = if (totalDragX < 0f && canGoNext) {
                                                     curlAnchorYNorm = startYNorm
                                                     isCurlDragging = true
@@ -4444,15 +4453,31 @@ fun EpubReaderScreen(
                                                     val curXNorm = (change.position.x / w).coerceIn(-0.08f, 1.02f)
                                                     val dragDistNorm = (-totalDragX / w).coerceAtLeast(0f)
                                                     val grabMargin = (1f - startXNorm).coerceAtLeast(0f)
-                                                    val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
-                                                    val smoothFingerX = (curXNorm + grabMargin * (1f - blend)).coerceIn(0f, 0.998f)
+                                                    val blend = (dragDistNorm / 0.24f).coerceIn(0f, 1f)
+                                                    var smoothFingerX = (curXNorm + grabMargin * (1f - blend)).coerceIn(0f, 0.996f)
+                                                    // Keep a tactile corner lift while sliding vertically along the right edge
+                                                    val verticalSlideNorm = (abs(totalDragY) / (h * 0.22f)).coerceIn(0f, 1f)
+                                                    if (startX >= w * 0.70f && verticalSlideNorm > 0.05f) {
+                                                        val minPeelCap = 1f - (0.055f * verticalSlideNorm)
+                                                        smoothFingerX = smoothFingerX.coerceAtMost(minPeelCap)
+                                                    }
                                                     lastSmoothFingerX = smoothFingerX
-                                                    liveTipXNorm = if (useDualSpread) {
+                                                    val targetTipX = if (useDualSpread) {
                                                         smoothFingerX.coerceIn(0.004f, 0.996f)
                                                     } else {
                                                         (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
                                                     }
-                                                    liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
+                                                    val targetTipY = (change.position.y / h).coerceIn(0.03f, 0.97f)
+                                                    if (!hasSeededSmoothCurl) {
+                                                        smoothedTipX = targetTipX
+                                                        smoothedTipY = targetTipY
+                                                        hasSeededSmoothCurl = true
+                                                    } else {
+                                                        smoothedTipX = smoothedTipX * 0.36f + targetTipX * 0.64f
+                                                        smoothedTipY = smoothedTipY * 0.36f + targetTipY * 0.64f
+                                                    }
+                                                    liveTipXNorm = smoothedTipX
+                                                    liveTipYNorm = smoothedTipY
                                                 }
                                             }
                                             -1 -> if (canGoPrev) {
@@ -4464,15 +4489,25 @@ fun EpubReaderScreen(
                                                 } else {
                                                     val curXNorm = (change.position.x / w).coerceIn(0f, 1.05f)
                                                     val dragDistNorm = (totalDragX / w).coerceAtLeast(0f)
-                                                    val blend = (dragDistNorm / 0.28f).coerceIn(0f, 1f)
+                                                    val blend = (dragDistNorm / 0.24f).coerceIn(0f, 1f)
                                                     val smoothFingerX = (curXNorm - startXNorm * (1f - blend)).coerceIn(0.002f, 0.998f)
                                                     lastSmoothFingerX = smoothFingerX
-                                                    liveTipXNorm = if (useDualSpread) {
+                                                    val targetTipX = if (useDualSpread) {
                                                         smoothFingerX.coerceIn(0.004f, 0.996f)
                                                     } else {
                                                         (-1.12f + 2.12f * smoothFingerX).coerceIn(-1.12f, 0.996f)
                                                     }
-                                                    liveTipYNorm = (change.position.y / h).coerceIn(0.04f, 0.96f)
+                                                    val targetTipY = (change.position.y / h).coerceIn(0.03f, 0.97f)
+                                                    if (!hasSeededSmoothCurl) {
+                                                        smoothedTipX = targetTipX
+                                                        smoothedTipY = targetTipY
+                                                        hasSeededSmoothCurl = true
+                                                    } else {
+                                                        smoothedTipX = smoothedTipX * 0.36f + targetTipX * 0.64f
+                                                        smoothedTipY = smoothedTipY * 0.36f + targetTipY * 0.64f
+                                                    }
+                                                    liveTipXNorm = smoothedTipX
+                                                    liveTipYNorm = smoothedTipY
                                                 }
                                             }
                                         }
@@ -4556,7 +4591,6 @@ fun EpubReaderScreen(
                                         } else {
                                             val releaseX = liveTipXNorm
                                             val releaseY = liveTipYNorm
-                                            val anchorY = curlAnchorYNorm
                                             coroutineScope.launch {
                                                 curlTipXAnim.snapTo(releaseX)
                                                 curlTipYAnim.snapTo(releaseY)
@@ -4573,10 +4607,11 @@ fun EpubReaderScreen(
                                                     } else {
                                                         1f
                                                     }
+                                                    val targetY = if (shouldComplete) 0.50f else releaseY
                                                     val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
-                                                    val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
+                                                    val durationMs = (170 + (remaining * 230f)).toInt().coerceIn(160, 390)
                                                     val yJob = launch {
-                                                        curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
+                                                        curlTipYAnim.animateTo(targetY, tween(durationMs, easing = FastOutSlowInEasing))
                                                     }
                                                     curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
                                                     yJob.cancel()
@@ -4595,10 +4630,11 @@ fun EpubReaderScreen(
                                                     } else {
                                                         if (useDualSpread) 0f else -1.24f
                                                     }
+                                                    val targetY = if (shouldComplete) releaseY else 0.50f
                                                     val remaining = if (shouldComplete) (1f - progressFrac).coerceIn(0f, 1f) else progressFrac.coerceIn(0f, 1f)
-                                                    val durationMs = (160 + (remaining * 210f)).toInt().coerceIn(150, 360)
+                                                    val durationMs = (170 + (remaining * 230f)).toInt().coerceIn(160, 390)
                                                     val yJob = launch {
-                                                        curlTipYAnim.animateTo(anchorY, tween(durationMs, easing = FastOutSlowInEasing))
+                                                        curlTipYAnim.animateTo(targetY, tween(durationMs, easing = FastOutSlowInEasing))
                                                     }
                                                     curlTipXAnim.animateTo(targetX, tween(durationMs, easing = FastOutSlowInEasing))
                                                     yJob.cancel()
