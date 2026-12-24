@@ -126,7 +126,18 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     )
     var customMetaMap by mutableStateOf<Map<String, CustomBookMeta>>(repository.loadAllCustomBookMeta())
         private set
+    var seriesCatalog by mutableStateOf<Map<String, List<SeriesCatalogEntry>>>(repository.loadSeriesCatalog())
+        private set
     var customMetaRevision by mutableIntStateOf(0)
+
+    var activeSeriesDetailKey by mutableStateOf<String?>(null)
+    var activeSeriesDetailName by mutableStateOf("")
+    var activeSeriesDetailShelf by mutableStateOf("AUDIO")
+
+    var geminiApiKey by mutableStateOf(repository.getGeminiApiKey())
+        private set
+    var isOrganizingSeriesWithAi by mutableStateOf(false)
+        private set
 
     var ebooks by mutableStateOf<List<Ebook>>(repository.loadEbooksCache())
     var currentEbookId by mutableStateOf(repository.getLastEbookId() ?: "")
@@ -141,6 +152,8 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
         private set
     var isEbookReaderActive by mutableStateOf(false)
     var isEbookTtsPlaying by mutableStateOf(false)
+    var isModalBlockingEbookReader by mutableStateOf(false)
+    var isReaderInternalSheetOpen by mutableStateOf(false)
     private val _volumeKeyPageTurnEvents = MutableSharedFlow<Int>(extraBufferCapacity = 8)
     val volumeKeyPageTurnEvents: SharedFlow<Int> = _volumeKeyPageTurnEvents.asSharedFlow()
 
@@ -273,7 +286,13 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     }
 
     fun saveCustomMeta(itemId: String, meta: CustomBookMeta) {
-        val updated = repository.saveCustomBookMeta(itemId, meta)
+        val existing = customMetaMap[itemId] ?: CustomBookMeta()
+        val merged = meta.copy(
+            aiSeries = if (meta.customSeries.isNotBlank() || meta.excludeFromSeries) "" else existing.aiSeries,
+            aiSeriesOrder = if (meta.customSeries.isNotBlank() || meta.excludeFromSeries) null else existing.aiSeriesOrder,
+            excludeFromSeries = if (meta.customSeries.isNotBlank()) false else meta.excludeFromSeries
+        )
+        val updated = repository.saveCustomBookMeta(itemId, merged)
         customMetaMap = updated
         // If user deleted the last occurrence of the currently filtered tag, clear the stale tag filter
         val activeTag = selectedTagFilter
@@ -286,12 +305,39 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
         customMetaRevision++
     }
 
+    fun removeBookFromSeries(itemId: String) {
+        val existing = customMetaMap[itemId] ?: CustomBookMeta()
+        val updated = repository.saveCustomBookMeta(
+            itemId,
+            CustomBookMeta(
+                customSeries = "",
+                seriesOrder = null,
+                tags = existing.tags,
+                aiSeries = "",
+                aiSeriesOrder = null,
+                excludeFromSeries = true
+            )
+        )
+        customMetaMap = updated
+        customMetaRevision++
+    }
+
     fun clearCustomMeta(itemId: String) {
-        saveCustomMeta(itemId, CustomBookMeta())
+        val updated = repository.saveCustomBookMeta(itemId, CustomBookMeta())
+        customMetaMap = updated
+        val activeTag = selectedTagFilter
+        if (activeTag != null) {
+            val allTags = collectAllKnownTags(updated)
+            if (allTags.none { it.equals(activeTag, ignoreCase = true) }) {
+                updateSelectedTagFilter(null)
+            }
+        }
+        customMetaRevision++
     }
 
     fun reloadCustomMeta() {
         customMetaMap = repository.loadAllCustomBookMeta()
+        seriesCatalog = repository.loadSeriesCatalog()
         val activeTag = selectedTagFilter
         if (activeTag != null) {
             val allTags = collectAllKnownTags(customMetaMap)
@@ -300,6 +346,83 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
             }
         }
         customMetaRevision++
+    }
+
+    fun openSeriesDetail(seriesKey: String, seriesName: String, shelf: String) {
+        activeSeriesDetailKey = normalizeSeriesKey(seriesKey)
+        activeSeriesDetailName = seriesName.trim()
+        activeSeriesDetailShelf = shelf
+    }
+
+    fun closeSeriesDetail() {
+        activeSeriesDetailKey = null
+        activeSeriesDetailName = ""
+    }
+
+    fun saveGeminiApiKey(key: String) {
+        val clean = key.trim()
+        repository.saveGeminiApiKey(clean)
+        geminiApiKey = clean
+    }
+
+    fun clearGeminiApiKey() {
+        repository.clearGeminiApiKey()
+        geminiApiKey = ""
+    }
+
+    fun organizeSeriesWithAi(onComplete: (String) -> Unit) {
+        if (isOrganizingSeriesWithAi) return
+        val key = geminiApiKey.trim()
+        if (key.isEmpty()) {
+            onComplete("Add your free Gemini API key in Settings to auto-organize series and detect missing books.")
+            return
+        }
+        val promptItems = buildList {
+            books.forEach { b ->
+                add(LibraryBookPromptItem(id = b.id, title = b.title, author = b.author))
+            }
+            ebooks.forEach { eb ->
+                add(LibraryBookPromptItem(id = eb.id, title = eb.title, author = eb.author))
+            }
+        }
+        if (promptItems.isEmpty()) {
+            onComplete("Your library is empty. Add some Audiobooks or eBooks first.")
+            return
+        }
+
+        isOrganizingSeriesWithAi = true
+        viewModelScope.launch {
+            val result = organizeLibrarySeriesWithGemini(
+                apiKey = key,
+                items = promptItems,
+                existingMetaMap = customMetaMap,
+                existingSeriesCatalog = seriesCatalog
+            )
+            when (result) {
+                is GeminiOrganizeResult.Success -> {
+                    val (savedMeta, savedCatalog) = repository.saveBulkCustomMetaAndCatalog(
+                        metaMap = result.mergeResult.updatedMetaMap,
+                        catalog = result.mergeResult.updatedSeriesCatalog
+                    )
+                    customMetaMap = savedMeta
+                    seriesCatalog = savedCatalog
+                    customMetaRevision++
+                    isOrganizingSeriesWithAi = false
+                    val booksCount = result.mergeResult.organizedBooksCount
+                    val seriesCount = result.mergeResult.seriesCount
+                    val summary = if (booksCount > 0 || seriesCount > 0) {
+                        "Organized $booksCount book(s) across $seriesCount series."
+                    } else {
+                        "AI finished scanning — no new book series detected."
+                    }
+                    onComplete(summary)
+                }
+                is GeminiOrganizeResult.Failure -> {
+                    isOrganizingSeriesWithAi = false
+                    onComplete(result.userMessage)
+                }
+            }
+        }
     }
 
     fun allKnownSeriesNames(): List<String> {

@@ -605,6 +605,55 @@ class AudiobookRepository(context: Context) {
         return saveCustomBookMeta(itemId, CustomBookMeta())
     }
 
+    fun loadSeriesCatalog(): Map<String, List<SeriesCatalogEntry>> = synchronized(stateLock) {
+        val store = ensureStoreLoaded()
+        seriesCatalogFromJson(store.optJSONObject("seriesCatalog"))
+    }
+
+    fun saveSeriesCatalog(catalog: Map<String, List<SeriesCatalogEntry>>): Map<String, List<SeriesCatalogEntry>> {
+        val normalized = synchronized(stateLock) {
+            val store = ensureStoreLoaded()
+            val json = seriesCatalogToJson(catalog)
+            store.put("seriesCatalog", json)
+            seriesCatalogFromJson(json)
+        }
+        scheduleStoreFlush(immediate = true)
+        return normalized
+    }
+
+    fun saveBulkCustomMetaAndCatalog(
+        metaMap: Map<String, CustomBookMeta>,
+        catalog: Map<String, List<SeriesCatalogEntry>>
+    ): Pair<Map<String, CustomBookMeta>, Map<String, List<SeriesCatalogEntry>>> {
+        val result = synchronized(stateLock) {
+            val store = ensureStoreLoaded()
+            val metaJson = customBookMetaMapToJson(metaMap)
+            val catalogJson = seriesCatalogToJson(catalog)
+            store.put("customMeta", metaJson)
+            store.put("seriesCatalog", catalogJson)
+            customBookMetaMapFromJson(metaJson) to seriesCatalogFromJson(catalogJson)
+        }
+        scheduleStoreFlush(immediate = true)
+        return result
+    }
+
+    /**
+     * Local-only Gemini API key stored strictly in private SharedPreferences —
+     * NEVER written into library.json or exported .zip backups.
+     */
+    fun getGeminiApiKey(): String = prefs.getString(PREF_GEMINI_API_KEY, "")?.trim().orEmpty()
+
+    fun saveGeminiApiKey(apiKey: String) {
+        val clean = apiKey.trim()
+        val editor = prefs.edit()
+        if (clean.isEmpty()) editor.remove(PREF_GEMINI_API_KEY) else editor.putString(PREF_GEMINI_API_KEY, clean)
+        editor.apply()
+    }
+
+    fun clearGeminiApiKey() {
+        prefs.edit().remove(PREF_GEMINI_API_KEY).apply()
+    }
+
     suspend fun downloadLibrivoxAudiobook(book: DiscoveryBook): Audiobook? = withContext(Dispatchers.IO) {
         val rawUrl = book.audioDownloadUrl.trim()
         val lowerUrl = rawUrl.lowercase(Locale.ROOT)
@@ -773,6 +822,7 @@ class AudiobookRepository(context: Context) {
             root.put("chaptersCache", JSONObject())
             root.put("highlights", JSONArray())
             root.put("customMeta", JSONObject())
+            root.put("seriesCatalog", JSONObject())
         } catch (t: Throwable) {
             Log.w(TAG, "Preference migration encountered non-fatal error", t)
         }
@@ -957,7 +1007,8 @@ class AudiobookRepository(context: Context) {
                 parsedStore.has("ebooks") ||
                 parsedStore.has("progress") ||
                 parsedStore.has("highlights") ||
-                parsedStore.has("customMeta")
+                parsedStore.has("customMeta") ||
+                parsedStore.has("seriesCatalog")
             if (!isValidBackup) return@withContext false
 
             synchronized(stateLock) {

@@ -48,6 +48,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -361,13 +363,15 @@ class MainActivity : ComponentActivity() {
                     settingEnabled = libraryViewModel.volumeKeyPageTurnEnabled,
                     isEbookReaderActive = libraryViewModel.isEbookReaderActive,
                     isAudiobookPlaying = audiobookPlaying,
-                    isEbookTtsPlaying = libraryViewModel.isEbookTtsPlaying
+                    isEbookTtsPlaying = libraryViewModel.isEbookTtsPlaying,
+                    isModalBlocking = libraryViewModel.isModalBlockingEbookReader
                 )
                 if (shouldIntercept) {
-                    if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                         val direction = if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1
                         libraryViewModel.emitVolumeKeyPageTurn(direction)
                     }
+                    // Consume ACTION_DOWN (including repeats) and ACTION_UP so Android never adjusts volume or shows the volume bar.
                     return true
                 }
             }
@@ -1119,8 +1123,37 @@ fun FablewoodAudiobookApp(
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isFoldableUnfolded = maxWidth >= 600.dp
 
-            val isEbookReaderVisible = (viewModel.isEbookReaderFullScreen && activeEbook != null) ||
-                (isFoldableUnfolded && !viewModel.isPlayerFullScreen && !viewModel.isCarModeActive && viewModel.shelfMode == "EBOOK" && activeEbook != null)
+            val isEbookReaderVisible = viewModel.activeSeriesDetailKey == null && (
+                (viewModel.isEbookReaderFullScreen && activeEbook != null) ||
+                    (isFoldableUnfolded && !viewModel.isPlayerFullScreen && !viewModel.isCarModeActive && viewModel.shelfMode == "EBOOK" && activeEbook != null)
+                )
+            val hasBlockingModalForReader = drawerState.isOpen ||
+                viewModel.activeSeriesDetailKey != null ||
+                viewModel.isReaderInternalSheetOpen ||
+                showCoverOptionsDialog ||
+                showEditSeriesTagsDialog ||
+                showAllFilesPermissionPrompt ||
+                showDiscoveryDialog ||
+                selectedDiscoveryBookForDetail != null ||
+                showStoreLinksDialog ||
+                showViewDialog ||
+                showSortDialog ||
+                showSettingsDialog ||
+                showAudioFXDialog ||
+                showChaptersDialog ||
+                showBookmarksDialog ||
+                showSpeedDialog ||
+                showAddBookmarkPrompt ||
+                showSleepMenu ||
+                showAnalyticsDialog
+
+            LaunchedEffect(isEbookReaderVisible) {
+                viewModel.isEbookReaderActive = isEbookReaderVisible
+            }
+            LaunchedEffect(hasBlockingModalForReader) {
+                viewModel.isModalBlockingEbookReader = hasBlockingModalForReader
+            }
+
             val shouldKeepScreenOn = viewModel.keepScreenAwake &&
                 ((viewModel.isCarModeActive && activeBook != null) || isEbookReaderVisible)
 
@@ -1332,6 +1365,7 @@ fun FablewoodAudiobookApp(
                                         book.author.contains(viewModel.searchQuery, ignoreCase = true) ||
                                         book.series.contains(viewModel.searchQuery, ignoreCase = true) ||
                                         meta.customSeries.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        meta.aiSeries.contains(viewModel.searchQuery, ignoreCase = true) ||
                                         meta.tags.any { it.contains(viewModel.searchQuery, ignoreCase = true) }
                                 }
                             }
@@ -1367,6 +1401,7 @@ fun FablewoodAudiobookApp(
                                     eb.title.contains(viewModel.searchQuery, ignoreCase = true) ||
                                         eb.author.contains(viewModel.searchQuery, ignoreCase = true) ||
                                         meta.customSeries.contains(viewModel.searchQuery, ignoreCase = true) ||
+                                        meta.aiSeries.contains(viewModel.searchQuery, ignoreCase = true) ||
                                         meta.tags.any { it.contains(viewModel.searchQuery, ignoreCase = true) }
                                 }
                             }
@@ -1458,6 +1493,14 @@ fun FablewoodAudiobookApp(
                                         liveCoverSearchQuery = initialCleanQuery
                                         showCoverOptionsDialog = true
                                         viewModel.searchOnlineCoverCandidates(initialCleanQuery)
+                                    },
+                                    onOpenSeriesDetail = { seriesKey, seriesName ->
+                                        viewModel.openSeriesDetail(seriesKey, seriesName, "AUDIO")
+                                    },
+                                    onOrganizeSeriesWithAi = {
+                                        viewModel.organizeSeriesWithAi { message ->
+                                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                        }
                                     }
                                 )
                             } else {
@@ -1488,6 +1531,14 @@ fun FablewoodAudiobookApp(
                                         liveCoverSearchQuery = initialCleanQuery
                                         showCoverOptionsDialog = true
                                         viewModel.searchOnlineCoverCandidates(initialCleanQuery)
+                                    },
+                                    onOpenSeriesDetail = { seriesKey, seriesName ->
+                                        viewModel.openSeriesDetail(seriesKey, seriesName, "EBOOK")
+                                    },
+                                    onOrganizeSeriesWithAi = {
+                                        viewModel.organizeSeriesWithAi { message ->
+                                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                        }
                                     }
                                 )
                             }
@@ -1497,6 +1548,49 @@ fun FablewoodAudiobookApp(
             }
 
             when {
+                viewModel.activeSeriesDetailKey != null -> {
+                    SeriesDetailScreen(
+                        seriesKey = viewModel.activeSeriesDetailKey!!,
+                        seriesName = viewModel.activeSeriesDetailName,
+                        shelfMode = viewModel.activeSeriesDetailShelf,
+                        viewModel = viewModel,
+                        onBack = { viewModel.closeSeriesDetail() },
+                        onOpenAudiobook = { book ->
+                            viewModel.closeSeriesDetail()
+                            viewModel.repository.touchBookLastPlayed(book.id)
+                            viewModel.progressRevision++
+                            if (book.id == viewModel.currentBookId && player.mediaItemCount > 0) {
+                                if (!isFoldableUnfolded) viewModel.isPlayerFullScreen = true
+                            } else {
+                                val snapshotPos = player.currentPosition
+                                val snapshotIdx = player.currentMediaItemIndex
+                                activeBook?.let { curr ->
+                                    viewModel.saveProgressNow(curr.id, snapshotIdx, snapshotPos)
+                                }
+                                player.playWhenReady = false
+                                player.pause()
+
+                                viewModel.selectBookMetadata(book, isDifferentBook = true)
+                                val savedTrackIdx = viewModel.repository.getBookTrackIndex(book.id)
+                                val savedPos = viewModel.repository.getBookPosition(book.id)
+                                binder.playBook(book, savedTrackIdx, savedPos, false)
+                                if (!isFoldableUnfolded) viewModel.isPlayerFullScreen = true
+                            }
+                        },
+                        onOpenEbook = { ebook ->
+                            viewModel.closeSeriesDetail()
+                            viewModel.selectEbook(ebook, openFullScreen = !isFoldableUnfolded)
+                        },
+                        onLongPressOwnedBook = { itemId, title, author, detectedSeries ->
+                            targetCoverItemId = itemId
+                            targetCoverBookTitle = title
+                            targetCoverBookAuthor = author
+                            targetCoverDetectedSeries = detectedSeries
+                            showEditSeriesTagsDialog = true
+                        }
+                    )
+                }
+
                 viewModel.isCarModeActive && activeBook != null -> {
                     CarModeScreen(
                         book = activeBook,
@@ -1536,8 +1630,8 @@ fun FablewoodAudiobookApp(
                         onUpdateTheme = { th -> viewModel.updateEbookReaderTheme(th) },
                         onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = true) },
                         volumeKeyPageTurnEvents = viewModel.volumeKeyPageTurnEvents,
-                        onReaderActiveChanged = { active -> viewModel.isEbookReaderActive = active },
-                        onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing }
+                        onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing },
+                        onModalOverlayChanged = { open -> viewModel.isReaderInternalSheetOpen = open }
                     )
                 }
 
@@ -1575,8 +1669,8 @@ fun FablewoodAudiobookApp(
                                         onUpdateTheme = { th -> viewModel.updateEbookReaderTheme(th) },
                                         onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = false) },
                                         volumeKeyPageTurnEvents = viewModel.volumeKeyPageTurnEvents,
-                                        onReaderActiveChanged = { active -> viewModel.isEbookReaderActive = active },
-                                        onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing }
+                                        onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing },
+                                        onModalOverlayChanged = { open -> viewModel.isReaderInternalSheetOpen = open }
                                     )
                                 } else {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2479,6 +2573,11 @@ fun FablewoodAudiobookApp(
                 showEditSeriesTagsDialog = false
                 Toast.makeText(context, "Series & tag overrides cleared", Toast.LENGTH_SHORT).show()
             },
+            onRemoveFromSeries = {
+                viewModel.removeBookFromSeries(targetCoverItemId)
+                showEditSeriesTagsDialog = false
+                Toast.makeText(context, "Removed book from series", Toast.LENGTH_SHORT).show()
+            },
             onDismiss = { showEditSeriesTagsDialog = false }
         )
     }
@@ -2824,6 +2923,97 @@ fun FablewoodAudiobookApp(
                             if (viewModel.isBatchFetchingCovers) "Finding Missing Covers..."
                             else "Auto-Find Missing Covers"
                         )
+                    }
+
+                    HorizontalDivider()
+
+                    var geminiKeyDraft by remember(showSettingsDialog, viewModel.geminiApiKey) {
+                        mutableStateOf(viewModel.geminiApiKey)
+                    }
+                    var showGeminiKeyPlain by remember(showSettingsDialog) { mutableStateOf(false) }
+
+                    Text(
+                        text = "Gemini AI (Optional)",
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    Text(
+                        text = "Stored only on this device (never included in backups). Used only to group book series and detect missing titles from titles & authors.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = geminiKeyDraft,
+                        onValueChange = { next ->
+                            geminiKeyDraft = next
+                            viewModel.saveGeminiApiKey(next)
+                        },
+                        label = { Text("Gemini API Key") },
+                        placeholder = { Text("Paste your free Gemini API key") },
+                        singleLine = true,
+                        visualTransformation = if (showGeminiKeyPlain) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showGeminiKeyPlain = !showGeminiKeyPlain }) {
+                                Icon(
+                                    imageVector = if (showGeminiKeyPlain) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showGeminiKeyPlain) "Hide API key" else "Show API key"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_gemini_api_key_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (geminiKeyDraft.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    geminiKeyDraft = ""
+                                    viewModel.clearGeminiApiKey()
+                                    Toast.makeText(context, "Gemini API key cleared", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.testTag("settings_gemini_api_key_clear")
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                viewModel.saveGeminiApiKey(geminiKeyDraft)
+                                viewModel.organizeSeriesWithAi { msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            enabled = !viewModel.isOrganizingSeriesWithAi,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_organize_series_ai_button")
+                        ) {
+                            if (viewModel.isOrganizingSeriesWithAi) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Organizing...")
+                            } else {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Organize Series with AI")
+                            }
+                        }
                     }
 
                     HorizontalDivider()

@@ -2454,7 +2454,9 @@ fun BookshelfContent(
     onAutoScanDevice: () -> Unit,
     onChooseFolder: () -> Unit,
     onSelectBook: (Audiobook) -> Unit,
-    onLongPressBook: (Audiobook) -> Unit
+    onLongPressBook: (Audiobook) -> Unit,
+    onOpenSeriesDetail: (seriesKey: String, seriesName: String) -> Unit = { _, _ -> },
+    onOrganizeSeriesWithAi: () -> Unit = {}
 ) {
     var showQuotesHub by remember { mutableStateOf(false) }
     var studioQuoteHighlight by remember { mutableStateOf<EbookHighlight?>(null) }
@@ -2514,6 +2516,34 @@ fun BookshelfContent(
         viewModel.allKnownTags()
     }
     val customMetaMap = viewModel.customMetaMap
+    val seriesCatalog = viewModel.seriesCatalog
+
+    val collapsedSeriesGroups = remember(
+        books,
+        activeBookId,
+        viewModel.smartShelfFilter,
+        viewModel.progressRevision,
+        viewModel.completedBooksCount,
+        viewModel.customMetaRevision,
+        seriesCatalog
+    ) {
+        if (viewModel.smartShelfFilter != "SERIES") {
+            emptyList()
+        } else {
+            buildCollapsedSeriesGroups(
+                items = books,
+                idOf = { it.id },
+                titleOf = { it.title },
+                authorOf = { it.author },
+                rawSeriesOf = { it.series },
+                statusOf = { viewModel.getAudiobookStatus(it) },
+                activeItemId = activeBookId,
+                customMetaMap = customMetaMap,
+                seriesCatalog = seriesCatalog,
+                crossShelfKeys = viewModel.crossShelfSeriesKeys()
+            )
+        }
+    }
 
     val filteredBooks = remember(
         books,
@@ -2527,24 +2557,7 @@ fun BookshelfContent(
             "READING" -> books.filter { viewModel.getAudiobookStatus(it) == "READING" }
             "UNREAD" -> books.filter { viewModel.getAudiobookStatus(it) == "UNREAD" }
             "FINISHED" -> books.filter { viewModel.getAudiobookStatus(it) == "FINISHED" }
-            "SERIES" -> {
-                val authorCounts = books
-                    .filter { !it.author.equals("Unknown Author", ignoreCase = true) && it.author.isNotBlank() }
-                    .groupingBy { it.author.lowercase(Locale.ROOT) }
-                    .eachCount()
-
-                books.filter { b ->
-                    resolveEffectiveSeriesName(b.id, b.series, b.title, customMetaMap).isNotBlank() ||
-                        customMetaMap[b.id]?.seriesOrder != null ||
-                        (authorCounts[b.author.lowercase(Locale.ROOT)] ?: 0) >= 2
-                }.sortedWith { a, b ->
-                    val seriesA = resolveEffectiveSeriesName(a.id, a.series, a.title, customMetaMap).ifBlank { a.author }
-                    val seriesB = resolveEffectiveSeriesName(b.id, b.series, b.title, customMetaMap).ifBlank { b.author }
-                    val groupCmp = compareNatural(seriesA, seriesB)
-                    if (groupCmp != 0) groupCmp
-                    else compareBooksWithinSeries(a.id, a.title, b.id, b.title, customMetaMap)
-                }
-            }
+            "SERIES" -> emptyList()
             "TAG" -> {
                 val activeTag = viewModel.selectedTagFilter
                 if (!activeTag.isNullOrBlank()) {
@@ -2567,12 +2580,91 @@ fun BookshelfContent(
             onOpenQuotesHub = { showQuotesHub = true }
         )
 
-        if (filteredBooks.isEmpty()) {
+        if (viewModel.smartShelfFilter == "SERIES") {
+            if (collapsedSeriesGroups.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    OrganizeSeriesAiBanner(
+                        isOrganizing = viewModel.isOrganizingSeriesWithAi,
+                        hasApiKey = viewModel.geminiApiKey.isNotBlank(),
+                        onClick = onOrganizeSeriesWithAi
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No book series found on your Audiobook shelf yet. Tap 'Organize Series with AI' above or long-press any book to set its Series Name & Order.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            } else if (viewMode == "GRID") {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 152.dp),
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "audio_series_ai_banner") {
+                        OrganizeSeriesAiBanner(
+                            isOrganizing = viewModel.isOrganizingSeriesWithAi,
+                            hasApiKey = viewModel.geminiApiKey.isNotBlank(),
+                            onClick = onOrganizeSeriesWithAi
+                        )
+                    }
+                    items(count = collapsedSeriesGroups.size, key = { idx -> "audio_series_${collapsedSeriesGroups[idx].seriesKey}" }) { index ->
+                        val group = collapsedSeriesGroups[index]
+                        CollapsedSeriesCard(
+                            group = group,
+                            isAudio = true,
+                            viewMode = "GRID",
+                            coverRevision = viewModel.coverRevision,
+                            loadCover = { book -> viewModel.repository.getOrFetchCoverArt(book) },
+                            onClick = { onOpenSeriesDetail(group.seriesKey, group.seriesName) }
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    item(key = "audio_series_ai_banner_list") {
+                        OrganizeSeriesAiBanner(
+                            isOrganizing = viewModel.isOrganizingSeriesWithAi,
+                            hasApiKey = viewModel.geminiApiKey.isNotBlank(),
+                            onClick = onOrganizeSeriesWithAi
+                        )
+                    }
+                    items(count = collapsedSeriesGroups.size, key = { idx -> "audio_series_list_${collapsedSeriesGroups[idx].seriesKey}" }) { index ->
+                        val group = collapsedSeriesGroups[index]
+                        CollapsedSeriesCard(
+                            group = group,
+                            isAudio = true,
+                            viewMode = "LIST",
+                            coverRevision = viewModel.coverRevision,
+                            loadCover = { book -> viewModel.repository.getOrFetchCoverArt(book) },
+                            onClick = { onOpenSeriesDetail(group.seriesKey, group.seriesName) }
+                        )
+                    }
+                }
+            }
+        } else if (filteredBooks.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = when {
-                        viewModel.smartShelfFilter == "SERIES" ->
-                            "No multi-book series found in your Audiobook library yet. Long-press a book to set its Series Name & Order."
                         viewModel.smartShelfFilter == "TAG" && !viewModel.selectedTagFilter.isNullOrBlank() ->
                             "No audiobooks tagged '${viewModel.selectedTagFilter}' yet."
                         viewModel.smartShelfFilter == "TAG" ->
@@ -2721,7 +2813,9 @@ fun EbookShelfContent(
     onScanDeviceEbooks: () -> Unit,
     onImportEpubFiles: () -> Unit,
     onSelectEbook: (Ebook) -> Unit,
-    onLongPressEbook: (Ebook) -> Unit
+    onLongPressEbook: (Ebook) -> Unit,
+    onOpenSeriesDetail: (seriesKey: String, seriesName: String) -> Unit = { _, _ -> },
+    onOrganizeSeriesWithAi: () -> Unit = {}
 ) {
     var showQuotesHub by remember { mutableStateOf(false) }
     var studioQuoteHighlight by remember { mutableStateOf<EbookHighlight?>(null) }
@@ -2786,6 +2880,33 @@ fun EbookShelfContent(
         viewModel.allKnownTags()
     }
     val customMetaMap = viewModel.customMetaMap
+    val seriesCatalog = viewModel.seriesCatalog
+
+    val collapsedSeriesGroups = remember(
+        ebooks,
+        activeEbookId,
+        viewModel.smartShelfFilter,
+        viewModel.progressRevision,
+        viewModel.customMetaRevision,
+        seriesCatalog
+    ) {
+        if (viewModel.smartShelfFilter != "SERIES") {
+            emptyList()
+        } else {
+            buildCollapsedSeriesGroups(
+                items = ebooks,
+                idOf = { it.id },
+                titleOf = { it.title },
+                authorOf = { it.author },
+                rawSeriesOf = { "" },
+                statusOf = { viewModel.getEbookStatus(it) },
+                activeItemId = activeEbookId,
+                customMetaMap = customMetaMap,
+                seriesCatalog = seriesCatalog,
+                crossShelfKeys = viewModel.crossShelfSeriesKeys()
+            )
+        }
+    }
 
     val filteredEbooks = remember(
         ebooks,
@@ -2798,24 +2919,7 @@ fun EbookShelfContent(
             "READING" -> ebooks.filter { viewModel.getEbookStatus(it) == "READING" }
             "UNREAD" -> ebooks.filter { viewModel.getEbookStatus(it) == "UNREAD" }
             "FINISHED" -> ebooks.filter { viewModel.getEbookStatus(it) == "FINISHED" }
-            "SERIES" -> {
-                val authorCounts = ebooks
-                    .filter { !it.author.equals("Unknown Author", ignoreCase = true) && it.author.isNotBlank() }
-                    .groupingBy { it.author.lowercase(Locale.ROOT) }
-                    .eachCount()
-
-                ebooks.filter { eb ->
-                    resolveEffectiveSeriesName(eb.id, "", eb.title, customMetaMap).isNotBlank() ||
-                        customMetaMap[eb.id]?.seriesOrder != null ||
-                        (authorCounts[eb.author.lowercase(Locale.ROOT)] ?: 0) >= 2
-                }.sortedWith { a, b ->
-                    val seriesA = resolveEffectiveSeriesName(a.id, "", a.title, customMetaMap).ifBlank { a.author }
-                    val seriesB = resolveEffectiveSeriesName(b.id, "", b.title, customMetaMap).ifBlank { b.author }
-                    val groupCmp = compareNatural(seriesA, seriesB)
-                    if (groupCmp != 0) groupCmp
-                    else compareBooksWithinSeries(a.id, a.title, b.id, b.title, customMetaMap)
-                }
-            }
+            "SERIES" -> emptyList()
             "TAG" -> {
                 val activeTag = viewModel.selectedTagFilter
                 if (!activeTag.isNullOrBlank()) {
@@ -2838,12 +2942,91 @@ fun EbookShelfContent(
             onOpenQuotesHub = { showQuotesHub = true }
         )
 
-        if (filteredEbooks.isEmpty()) {
+        if (viewModel.smartShelfFilter == "SERIES") {
+            if (collapsedSeriesGroups.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    OrganizeSeriesAiBanner(
+                        isOrganizing = viewModel.isOrganizingSeriesWithAi,
+                        hasApiKey = viewModel.geminiApiKey.isNotBlank(),
+                        onClick = onOrganizeSeriesWithAi
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No book series found on your eBooks shelf yet. Tap 'Organize Series with AI' above or long-press any eBook to set its Series Name & Order.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            } else if (viewMode == "GRID") {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 145.dp),
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "ebook_series_ai_banner") {
+                        OrganizeSeriesAiBanner(
+                            isOrganizing = viewModel.isOrganizingSeriesWithAi,
+                            hasApiKey = viewModel.geminiApiKey.isNotBlank(),
+                            onClick = onOrganizeSeriesWithAi
+                        )
+                    }
+                    items(count = collapsedSeriesGroups.size, key = { idx -> "ebook_series_${collapsedSeriesGroups[idx].seriesKey}" }) { index ->
+                        val group = collapsedSeriesGroups[index]
+                        CollapsedSeriesCard(
+                            group = group,
+                            isAudio = false,
+                            viewMode = "GRID",
+                            coverRevision = viewModel.coverRevision,
+                            loadCover = { eb -> viewModel.repository.getOrFetchEbookCoverArt(eb) },
+                            onClick = { onOpenSeriesDetail(group.seriesKey, group.seriesName) }
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    item(key = "ebook_series_ai_banner_list") {
+                        OrganizeSeriesAiBanner(
+                            isOrganizing = viewModel.isOrganizingSeriesWithAi,
+                            hasApiKey = viewModel.geminiApiKey.isNotBlank(),
+                            onClick = onOrganizeSeriesWithAi
+                        )
+                    }
+                    items(count = collapsedSeriesGroups.size, key = { idx -> "ebook_series_list_${collapsedSeriesGroups[idx].seriesKey}" }) { index ->
+                        val group = collapsedSeriesGroups[index]
+                        CollapsedSeriesCard(
+                            group = group,
+                            isAudio = false,
+                            viewMode = "LIST",
+                            coverRevision = viewModel.coverRevision,
+                            loadCover = { eb -> viewModel.repository.getOrFetchEbookCoverArt(eb) },
+                            onClick = { onOpenSeriesDetail(group.seriesKey, group.seriesName) }
+                        )
+                    }
+                }
+            }
+        } else if (filteredEbooks.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = when {
-                        viewModel.smartShelfFilter == "SERIES" ->
-                            "No multi-book series found on your eBooks shelf yet. Long-press an eBook to set its Series Name & Order."
                         viewModel.smartShelfFilter == "TAG" && !viewModel.selectedTagFilter.isNullOrBlank() ->
                             "No eBooks tagged '${viewModel.selectedTagFilter}' yet."
                         viewModel.smartShelfFilter == "TAG" ->
@@ -3137,7 +3320,8 @@ fun EpubReaderScreen(
     onReloadEbook: () -> Unit = {},
     volumeKeyPageTurnEvents: SharedFlow<Int>? = null,
     onReaderActiveChanged: (Boolean) -> Unit = {},
-    onTtsPlayingChanged: (Boolean) -> Unit = {}
+    onTtsPlayingChanged: (Boolean) -> Unit = {},
+    onModalOverlayChanged: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember { repository.getPreferences() }
@@ -3413,16 +3597,30 @@ fun EpubReaderScreen(
     var liveSlideProgress by remember { mutableFloatStateOf(0f) }
     val slideProgressAnim = remember { Animatable(0f) }
 
-    // Report active reader & TTS state to MainActivity for hardware volume-key interception
+    // Report TTS and internal modal overlay state to MainActivity for reliable hardware volume-key interception.
+    // Reader visibility itself is tracked deterministically in MainActivity from isEbookReaderVisible
+    // so pane transitions (embedded foldable pane <-> fullscreen) can never clear isEbookReaderActive.
     DisposableEffect(Unit) {
-        onReaderActiveChanged(true)
         onDispose {
-            onReaderActiveChanged(false)
             onTtsPlayingChanged(false)
+            onModalOverlayChanged(false)
         }
     }
     LaunchedEffect(isTtsPlaying) {
         onTtsPlayingChanged(isTtsPlaying)
+    }
+    val hasInternalReaderModal = showInBookSearchDialog ||
+        showVoicePickerDialog ||
+        showAddNoteDialogForPassage ||
+        showQuotesHubSheet ||
+        activeQuoteStudioPassage != null ||
+        activeFootnotePopup != null ||
+        showTocDialog ||
+        showReaderSettings ||
+        showCustomizeLayoutDrawer ||
+        showCustomThemeBuilder
+    LaunchedEffect(hasInternalReaderModal) {
+        onModalOverlayChanged(hasInternalReaderModal)
     }
     LaunchedEffect(isContinuousScroll) {
         if (!isContinuousScroll) {

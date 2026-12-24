@@ -38,10 +38,13 @@ fun EditSeriesAndTagsDialog(
     existingLibraryTags: List<String>,
     onSave: (CustomBookMeta) -> Unit,
     onClearOverrides: () -> Unit,
+    onRemoveFromSeries: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    var seriesText by remember(initialMeta) { mutableStateOf(initialMeta.customSeries) }
-    var orderText by remember(initialMeta) { mutableStateOf(formatSeriesOrderNumber(initialMeta.seriesOrder)) }
+    val effectiveInitialSeries = initialMeta.customSeries.ifBlank { initialMeta.aiSeries }
+    val effectiveInitialOrder = initialMeta.seriesOrder ?: initialMeta.aiSeriesOrder
+    var seriesText by remember(initialMeta) { mutableStateOf(effectiveInitialSeries) }
+    var orderText by remember(initialMeta) { mutableStateOf(formatSeriesOrderNumber(effectiveInitialOrder)) }
     var selectedTags by remember(initialMeta) { mutableStateOf(normalizeBookTags(initialMeta.tags)) }
     var newTagInput by remember { mutableStateOf("") }
     var orderError by remember { mutableStateOf(false) }
@@ -292,8 +295,27 @@ fun EditSeriesAndTagsDialog(
                     )
                 }
 
-                if (!initialMeta.isEmpty() || seriesText.isNotBlank() || orderText.isNotBlank() || selectedTags.isNotEmpty()) {
+                if (onRemoveFromSeries != null && (effectiveInitialSeries.isNotBlank() || detectedSeriesHint.isNotBlank())) {
                     HorizontalDivider()
+                    OutlinedButton(
+                        onClick = { onRemoveFromSeries() },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("remove_from_series_button")
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Remove Book from Series")
+                    }
+                }
+
+                if (!initialMeta.isEmpty() || seriesText.isNotBlank() || orderText.isNotBlank() || selectedTags.isNotEmpty()) {
+                    if (onRemoveFromSeries == null) HorizontalDivider()
                     TextButton(
                         onClick = { onClearOverrides() },
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),

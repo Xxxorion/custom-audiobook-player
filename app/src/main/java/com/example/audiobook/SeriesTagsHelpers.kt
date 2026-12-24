@@ -6,15 +6,89 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Per-book manual metadata stored inside library.json under "customMeta",
+ * Per-book custom & AI metadata stored inside library.json under "customMeta",
  * keyed by Audiobook.id or Ebook.id.
+ *
+ * Manual user overrides (customSeries / seriesOrder / excludeFromSeries) always take
+ * strict priority over AI suggestions (aiSeries / aiSeriesOrder) and embedded metadata.
  */
 data class CustomBookMeta(
     val customSeries: String = "",
     val seriesOrder: Double? = null,
-    val tags: List<String> = emptyList()
+    val tags: List<String> = emptyList(),
+    val aiSeries: String = "",
+    val aiSeriesOrder: Double? = null,
+    val excludeFromSeries: Boolean = false
 ) {
-    fun isEmpty(): Boolean = customSeries.isBlank() && seriesOrder == null && tags.isEmpty()
+    fun isEmpty(): Boolean =
+        customSeries.isBlank() &&
+            seriesOrder == null &&
+            tags.isEmpty() &&
+            aiSeries.isBlank() &&
+            aiSeriesOrder == null &&
+            !excludeFromSeries
+
+    fun hasManualSeriesOverride(): Boolean =
+        customSeries.isNotBlank() || seriesOrder != null || excludeFromSeries
+}
+
+/**
+ * Known book entry in a series catalog (stored in library.json under "seriesCatalog"),
+ * used to display unowned / missing books in their numbered order with a "Get" button.
+ */
+data class SeriesCatalogEntry(
+    val bookNumber: Double? = null,
+    val title: String,
+    val author: String = ""
+)
+
+/**
+ * Collapsed Audible-style Series card model for either the Audio or eBook shelf.
+ */
+data class CollapsedSeriesGroup<T>(
+    val seriesKey: String,
+    val seriesName: String,
+    val ownedItems: List<T>,
+    val featuredItem: T,
+    val featuredItemTitle: String,
+    val featuredBookNumber: Double?,
+    val author: String,
+    val ownedCount: Int,
+    val totalKnownCount: Int,
+    val isCrossShelf: Boolean
+)
+
+/**
+ * Unified row model inside the dedicated Series Detail screen (merges owned + missing books).
+ */
+sealed class SeriesDetailRow {
+    abstract val bookNumber: Double?
+    abstract val sortTitle: String
+
+    data class OwnedAudio(
+        val book: Audiobook,
+        override val bookNumber: Double?
+    ) : SeriesDetailRow() {
+        override val sortTitle: String get() = book.title
+    }
+
+    data class OwnedEbook(
+        val ebook: Ebook,
+        override val bookNumber: Double?
+    ) : SeriesDetailRow() {
+        override val sortTitle: String get() = ebook.title
+    }
+
+    data class Missing(
+        val entry: SeriesCatalogEntry
+    ) : SeriesDetailRow() {
+        override val bookNumber: Double? get() = entry.bookNumber
+        override val sortTitle: String get() = entry.title
+    }
+}
+
+fun normalizeSeriesKey(name: String): String {
+    return name.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
 }
 
 /**
@@ -40,10 +114,16 @@ fun normalizeCustomBookMeta(meta: CustomBookMeta): CustomBookMeta {
     val cleanSeries = meta.customSeries.trim().replace(Regex("\\s+"), " ")
     val cleanOrder = meta.seriesOrder?.takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.0 }
     val cleanTags = normalizeBookTags(meta.tags)
+    val cleanAiSeries = meta.aiSeries.trim().replace(Regex("\\s+"), " ")
+    val cleanAiOrder = meta.aiSeriesOrder?.takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.0 }
+    val cleanExclude = meta.excludeFromSeries && cleanSeries.isEmpty()
     return CustomBookMeta(
         customSeries = cleanSeries,
         seriesOrder = cleanOrder,
-        tags = cleanTags
+        tags = cleanTags,
+        aiSeries = cleanAiSeries,
+        aiSeriesOrder = cleanAiOrder,
+        excludeFromSeries = cleanExclude
     )
 }
 
@@ -61,7 +141,6 @@ fun formatSeriesOrderNumber(order: Double?): String {
     return if (abs(order - asLong.toDouble()) < 1e-6) {
         asLong.toString()
     } else {
-        // Trim trailing zeroes cleanly (e.g., 1.50 -> 1.5)
         String.format(Locale.US, "%.3f", order).trimEnd('0').trimEnd('.')
     }
 }
@@ -69,6 +148,19 @@ fun formatSeriesOrderNumber(order: Double?): String {
 fun formatSeriesOrderBadge(order: Double?): String {
     val num = formatSeriesOrderNumber(order)
     return if (num.isNotEmpty()) "#$num" else ""
+}
+
+fun formatBookNumberLabel(order: Double?): String {
+    val num = formatSeriesOrderNumber(order)
+    return if (num.isNotEmpty()) "Book $num" else ""
+}
+
+fun formatSeriesCountLabel(ownedCount: Int, totalKnownCount: Int): String {
+    return if (totalKnownCount > ownedCount) {
+        "$ownedCount of $totalKnownCount titles"
+    } else {
+        if (ownedCount == 1) "1 title" else "$ownedCount titles"
+    }
 }
 
 fun customBookMetaMapToJson(metaMap: Map<String, CustomBookMeta>): JSONObject {
@@ -90,6 +182,15 @@ fun customBookMetaMapToJson(metaMap: Map<String, CustomBookMeta>): JSONObject {
             meta.tags.forEach { tagsArr.put(it) }
             entry.put("tags", tagsArr)
         }
+        if (meta.aiSeries.isNotEmpty()) {
+            entry.put("aiSeries", meta.aiSeries)
+        }
+        if (meta.aiSeriesOrder != null) {
+            entry.put("aiSeriesOrder", meta.aiSeriesOrder)
+        }
+        if (meta.excludeFromSeries) {
+            entry.put("excludeFromSeries", true)
+        }
         root.put(cleanId, entry)
     }
     return root
@@ -109,6 +210,14 @@ fun customBookMetaMapFromJson(root: JSONObject?): Map<String, CustomBookMeta> {
         } else {
             null
         }
+        val aiSeries = entry.optString("aiSeries", "").trim()
+        val aiSeriesOrder = if (entry.has("aiSeriesOrder") && !entry.isNull("aiSeriesOrder")) {
+            val v = entry.optDouble("aiSeriesOrder", Double.NaN)
+            if (!v.isNaN() && !v.isInfinite() && v >= 0.0) v else null
+        } else {
+            null
+        }
+        val excludeFromSeries = entry.optBoolean("excludeFromSeries", false)
         val tagsArr = entry.optJSONArray("tags")
         val rawTags = mutableListOf<String>()
         if (tagsArr != null) {
@@ -121,7 +230,10 @@ fun customBookMetaMapFromJson(root: JSONObject?): Map<String, CustomBookMeta> {
             CustomBookMeta(
                 customSeries = customSeries,
                 seriesOrder = seriesOrder,
-                tags = rawTags
+                tags = rawTags,
+                aiSeries = aiSeries,
+                aiSeriesOrder = aiSeriesOrder,
+                excludeFromSeries = excludeFromSeries
             )
         )
         if (!normalized.isEmpty()) {
@@ -131,8 +243,65 @@ fun customBookMetaMapFromJson(root: JSONObject?): Map<String, CustomBookMeta> {
     return result
 }
 
+fun seriesCatalogToJson(catalog: Map<String, List<SeriesCatalogEntry>>): JSONObject {
+    val root = JSONObject()
+    for ((rawKey, entries) in catalog) {
+        val key = normalizeSeriesKey(rawKey)
+        if (key.isEmpty() || entries.isEmpty()) continue
+        val arr = JSONArray()
+        entries.forEach { entry ->
+            val cleanTitle = entry.title.trim()
+            if (cleanTitle.isNotEmpty()) {
+                val obj = JSONObject()
+                if (entry.bookNumber != null && !entry.bookNumber.isNaN() && !entry.bookNumber.isInfinite()) {
+                    obj.put("bookNumber", entry.bookNumber)
+                }
+                obj.put("title", cleanTitle)
+                obj.put("author", entry.author.trim())
+                arr.put(obj)
+            }
+        }
+        if (arr.length() > 0) {
+            root.put(key, arr)
+        }
+    }
+    return root
+}
+
+fun seriesCatalogFromJson(root: JSONObject?): Map<String, List<SeriesCatalogEntry>> {
+    if (root == null) return emptyMap()
+    val result = LinkedHashMap<String, List<SeriesCatalogEntry>>()
+    val keys = root.keys()
+    while (keys.hasNext()) {
+        val rawKey = keys.next()
+        val key = normalizeSeriesKey(rawKey)
+        if (key.isEmpty()) continue
+        val arr = root.optJSONArray(rawKey) ?: continue
+        val list = mutableListOf<SeriesCatalogEntry>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val title = obj.optString("title", "").trim()
+            if (title.isEmpty()) continue
+            val author = obj.optString("author", "").trim()
+            val num = if (obj.has("bookNumber") && !obj.isNull("bookNumber")) {
+                val v = obj.optDouble("bookNumber", Double.NaN)
+                if (!v.isNaN() && !v.isInfinite() && v >= 0.0) v else null
+            } else {
+                null
+            }
+            list.add(SeriesCatalogEntry(bookNumber = num, title = title, author = author))
+        }
+        if (list.isNotEmpty()) {
+            result[key] = list.sortedWith(compareBy<SeriesCatalogEntry> { it.bookNumber ?: Double.MAX_VALUE }
+                .thenComparator { a, b -> compareNatural(a.title, b.title) })
+        }
+    }
+    return result
+}
+
 /**
- * Fallback series detection from embedded series metadata or book title/filename.
+ * Loose title-only hint used ONLY as placeholder text inside the Edit Series dialog
+ * (NOT used to dump standalone books into the Series filter).
  */
 fun inferFallbackSeriesName(rawSeries: String, rawTitle: String): String {
     if (rawSeries.isNotBlank()) return rawSeries.trim()
@@ -166,7 +335,13 @@ fun extractTitleSeriesOrderNumber(title: String): Double? {
 }
 
 /**
- * Resolves the effective series name for a book/eBook, giving manual customSeries top priority.
+ * Strict series resolution for the Series shelf, collapsed Series cards, and "Next in series".
+ * Only returns a series name when the book actually belongs to a series:
+ *   1) Manual user customSeries (top priority)
+ *   2) AI-detected aiSeries
+ *   3) Explicit embedded/folder metadata (rawSeries)
+ * Never guesses standalone books by author count or generic title punctuation.
+ * Respects explicit user removal (`excludeFromSeries == true`).
  */
 fun resolveEffectiveSeriesName(
     itemId: String,
@@ -174,31 +349,37 @@ fun resolveEffectiveSeriesName(
     rawTitle: String,
     customMetaMap: Map<String, CustomBookMeta>
 ): String {
-    val manual = customMetaMap[itemId]?.customSeries?.trim().orEmpty()
+    val meta = customMetaMap[itemId]
+    val manual = meta?.customSeries?.trim().orEmpty()
     if (manual.isNotEmpty()) return manual
-    return inferFallbackSeriesName(rawSeries, rawTitle)
+    if (meta?.excludeFromSeries == true) return ""
+    val ai = meta?.aiSeries?.trim().orEmpty()
+    if (ai.isNotEmpty()) return ai
+    return rawSeries.trim()
 }
 
 /**
- * Resolves the effective series order number, giving manual seriesOrder top priority.
+ * Resolves the effective series order number:
+ *   1) Manual seriesOrder (top priority)
+ *   2) AI aiSeriesOrder
+ *   3) Explicit number in title ("Book 2", "#1.5", etc.)
  */
 fun resolveEffectiveSeriesOrder(
     itemId: String,
     rawTitle: String,
     customMetaMap: Map<String, CustomBookMeta>
 ): Double? {
-    val manual = customMetaMap[itemId]?.seriesOrder
+    val meta = customMetaMap[itemId]
+    val manual = meta?.seriesOrder
     if (manual != null && !manual.isNaN() && !manual.isInfinite()) return manual
+    val ai = meta?.aiSeriesOrder
+    if (ai != null && !ai.isNaN() && !ai.isInfinite()) return ai
     return extractTitleSeriesOrderNumber(rawTitle)
 }
 
 /**
  * Comparator for two items within the same series:
- * 1) Manual seriesOrder / extracted order number ascending (manual overrides title guessing;
- *    an item with a manual seriesOrder vs an item with only a title number still compares
- *    numerically so a novella with manual 1.5 slots cleanly between Book 1 and Book 2).
- * 2) If one has an order number and the other does not, the ordered item comes first.
- * 3) If effective orders are equal, manual seriesOrder takes slight precedence, then natural title sort.
+ * Manual seriesOrder -> AI seriesOrder -> title number ascending, then natural title sort.
  */
 fun compareBooksWithinSeries(
     idA: String,
@@ -209,8 +390,8 @@ fun compareBooksWithinSeries(
 ): Int {
     val manualA = customMetaMap[idA]?.seriesOrder
     val manualB = customMetaMap[idB]?.seriesOrder
-    val orderA = manualA ?: extractTitleSeriesOrderNumber(titleA)
-    val orderB = manualB ?: extractTitleSeriesOrderNumber(titleB)
+    val orderA = resolveEffectiveSeriesOrder(idA, titleA, customMetaMap)
+    val orderB = resolveEffectiveSeriesOrder(idB, titleB, customMetaMap)
 
     if (orderA != null && orderB != null) {
         val cmp = orderA.compareTo(orderB)
@@ -226,28 +407,32 @@ fun compareBooksWithinSeries(
 }
 
 /**
- * Finds the next Audiobook in the same effective series, prioritizing manual customSeries & seriesOrder.
+ * Finds the next Audiobook in the same effective series, prioritizing manual -> AI -> embedded series & order.
  */
 fun findNextAudiobookInSeries(
     current: Audiobook,
     library: List<Audiobook>,
     customMetaMap: Map<String, CustomBookMeta>
 ): Audiobook? {
-    val currentSeriesKey = resolveEffectiveSeriesName(
-        itemId = current.id,
-        rawSeries = current.series,
-        rawTitle = current.title,
-        customMetaMap = customMetaMap
-    ).lowercase(Locale.ROOT)
+    val currentSeriesKey = normalizeSeriesKey(
+        resolveEffectiveSeriesName(
+            itemId = current.id,
+            rawSeries = current.series,
+            rawTitle = current.title,
+            customMetaMap = customMetaMap
+        )
+    )
     if (currentSeriesKey.isBlank()) return null
 
     val seriesBooks = library.filter { candidate ->
-        resolveEffectiveSeriesName(
-            itemId = candidate.id,
-            rawSeries = candidate.series,
-            rawTitle = candidate.title,
-            customMetaMap = customMetaMap
-        ).lowercase(Locale.ROOT) == currentSeriesKey
+        normalizeSeriesKey(
+            resolveEffectiveSeriesName(
+                itemId = candidate.id,
+                rawSeries = candidate.series,
+                rawTitle = candidate.title,
+                customMetaMap = customMetaMap
+            )
+        ) == currentSeriesKey
     }
     if (seriesBooks.size < 2) return null
 
@@ -279,16 +464,14 @@ fun computeCrossShelfSeriesKeysFromItems(
     customMetaMap: Map<String, CustomBookMeta>
 ): Set<String> {
     val audioSeries = audioItems.mapNotNull { (id, rawSeries, title) ->
-        resolveEffectiveSeriesName(id, rawSeries, title, customMetaMap)
-            .lowercase(Locale.ROOT)
+        normalizeSeriesKey(resolveEffectiveSeriesName(id, rawSeries, title, customMetaMap))
             .takeIf { it.isNotBlank() }
     }.toSet()
 
     if (audioSeries.isEmpty()) return emptySet()
 
     val ebookSeries = ebookItems.mapNotNull { (id, title) ->
-        resolveEffectiveSeriesName(id, "", title, customMetaMap)
-            .lowercase(Locale.ROOT)
+        normalizeSeriesKey(resolveEffectiveSeriesName(id, "", title, customMetaMap))
             .takeIf { it.isNotBlank() }
     }.toSet()
 
@@ -296,8 +479,170 @@ fun computeCrossShelfSeriesKeysFromItems(
 }
 
 /**
- * Collects all distinct series names across Audiobooks, eBooks, and saved manual metadata,
- * preserving manual series casing first so quick-pick chips stay clean and typo-free.
+ * Normalizes a book title for loose deduplication between owned books and cached seriesCatalog entries
+ * (strips subtitles, articles, series/book numbers, and punctuation).
+ */
+fun normalizeTitleForSeriesMatch(rawTitle: String): String {
+    var t = rawTitle.trim().lowercase(Locale.ROOT)
+    // Remove parentheticals like "(Unabridged)" or "(Stormlight Archive, Book 1)"
+    t = t.replace(Regex("\\([^)]*\\)"), " ")
+    t = t.replace(Regex("\\[[^\\]]*]"), " ")
+    // Remove explicit "book 1", "vol. 2", "#3", "part 4" markers
+    t = t.replace(Regex("(?i)\\b(?:book|vol\\.?|volume|part|no\\.?)\\s*\\d+(?:\\.\\d+)?\\b"), " ")
+    t = t.replace(Regex("#\\s*\\d+(?:\\.\\d+)?"), " ")
+    // Strip subtitles after ":" or " - " if the leading part is meaningful
+    val beforeColon = t.substringBefore(':').trim()
+    if (beforeColon.length >= 4) t = beforeColon
+    val beforeDash = t.substringBefore(" - ").trim()
+    if (beforeDash.length >= 4) t = beforeDash
+    // Strip non-alphanumeric characters
+    t = t.replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+    // Strip leading articles
+    t = t.replace(Regex("^(?:the|a|an)\\s+"), "").trim()
+    return t
+}
+
+fun titlesLooselyMatch(titleA: String, titleB: String): Boolean {
+    val normA = normalizeTitleForSeriesMatch(titleA)
+    val normB = normalizeTitleForSeriesMatch(titleB)
+    if (normA.isEmpty() || normB.isEmpty()) return false
+    if (normA == normB) return true
+    if (normA.length >= 5 && normB.length >= 5 && (normA.contains(normB) || normB.contains(normA))) {
+        return true
+    }
+    // Check strong token overlap (e.g., "Way of Kings" vs "Stormlight Archive Way of Kings")
+    val wordsA = normA.split(' ').filter { it.length >= 3 }.toSet()
+    val wordsB = normB.split(' ').filter { it.length >= 3 }.toSet()
+    if (wordsA.size >= 2 && wordsB.size >= 2) {
+        val smaller = minOf(wordsA.size, wordsB.size)
+        val overlap = wordsA.intersect(wordsB).size
+        if (overlap >= smaller) return true
+    }
+    return false
+}
+
+/**
+ * Merges owned items in a series with known catalog books from [seriesCatalogEntries],
+ * filtering out catalog items that loosely match an already-owned title (or exact bookNumber
+ * when owned already covers that slot with a matching word) so owned books are never duplicated.
+ */
+fun mergeSeriesRowsWithCatalog(
+    ownedRows: List<SeriesDetailRow>,
+    catalogEntries: List<SeriesCatalogEntry>
+): List<SeriesDetailRow> {
+    val merged = ArrayList<SeriesDetailRow>(ownedRows.size + catalogEntries.size)
+    merged.addAll(ownedRows)
+
+    for (entry in catalogEntries) {
+        val alreadyOwned = ownedRows.any { owned ->
+            titlesLooselyMatch(owned.sortTitle, entry.title) ||
+                (entry.bookNumber != null &&
+                    owned.bookNumber != null &&
+                    abs(entry.bookNumber - owned.bookNumber!!) < 1e-4)
+        }
+        if (!alreadyOwned) {
+            merged.add(SeriesDetailRow.Missing(entry))
+        }
+    }
+
+    return merged.sortedWith { a, b ->
+        val numA = a.bookNumber
+        val numB = b.bookNumber
+        when {
+            numA != null && numB != null -> {
+                val cmp = numA.compareTo(numB)
+                if (cmp != 0) cmp else compareNatural(a.sortTitle, b.sortTitle)
+            }
+            numA != null -> -1
+            numB != null -> 1
+            else -> compareNatural(a.sortTitle, b.sortTitle)
+        }
+    }
+}
+
+/**
+ * Collapses a list of owned Audiobooks or eBooks into Audible-style Series groups.
+ * Only items with a strict series name (manual, AI, or explicit embedded series) are included.
+ * For each series, picks the currently active/in-progress book as featured cover/subtitle,
+ * or falls back to the lowest-numbered owned book.
+ */
+fun <T> buildCollapsedSeriesGroups(
+    items: List<T>,
+    idOf: (T) -> String,
+    titleOf: (T) -> String,
+    authorOf: (T) -> String,
+    rawSeriesOf: (T) -> String,
+    statusOf: (T) -> String,
+    activeItemId: String,
+    customMetaMap: Map<String, CustomBookMeta>,
+    seriesCatalog: Map<String, List<SeriesCatalogEntry>>,
+    crossShelfKeys: Set<String>
+): List<CollapsedSeriesGroup<T>> {
+    val grouped = LinkedHashMap<String, MutableList<T>>()
+    val displayNameByKey = LinkedHashMap<String, String>()
+
+    // Prefer manual casing first, then AI casing, then embedded
+    for (item in items) {
+        val id = idOf(item)
+        val effective = resolveEffectiveSeriesName(id, rawSeriesOf(item), titleOf(item), customMetaMap)
+        if (effective.isBlank()) continue
+        val key = normalizeSeriesKey(effective)
+        grouped.getOrPut(key) { mutableListOf() }.add(item)
+        val isManual = customMetaMap[id]?.customSeries?.isNotBlank() == true
+        if (isManual || !displayNameByKey.containsKey(key)) {
+            displayNameByKey[key] = effective
+        }
+    }
+
+    val groups = mutableListOf<CollapsedSeriesGroup<T>>()
+    for ((key, rawMembers) in grouped) {
+        val sortedMembers = rawMembers.sortedWith { a, b ->
+            compareBooksWithinSeries(idOf(a), titleOf(a), idOf(b), titleOf(b), customMetaMap)
+        }
+        val featured = sortedMembers.firstOrNull { idOf(it) == activeItemId && statusOf(it) == "READING" }
+            ?: sortedMembers.firstOrNull { statusOf(it) == "READING" }
+            ?: sortedMembers.first()
+
+        val featuredId = idOf(featured)
+        val featuredTitle = titleOf(featured)
+        val featuredNum = resolveEffectiveSeriesOrder(featuredId, featuredTitle, customMetaMap)
+        val author = authorOf(featured).takeIf { it.isNotBlank() && !it.equals("Unknown Author", true) }
+            ?: sortedMembers.firstOrNull { authorOf(it).isNotBlank() && !authorOf(it).equals("Unknown Author", true) }?.let(authorOf)
+            ?: authorOf(featured)
+
+        val catalogEntries = seriesCatalog[key].orEmpty()
+        val ownedPseudoRows = sortedMembers.map { m ->
+            val num = resolveEffectiveSeriesOrder(idOf(m), titleOf(m), customMetaMap)
+            SeriesDetailRow.Missing(SeriesCatalogEntry(bookNumber = num, title = titleOf(m), author = authorOf(m)))
+        }
+        val totalMergedCount = if (catalogEntries.isNotEmpty()) {
+            mergeSeriesRowsWithCatalog(ownedPseudoRows, catalogEntries).size.coerceAtLeast(sortedMembers.size)
+        } else {
+            sortedMembers.size
+        }
+
+        groups.add(
+            CollapsedSeriesGroup(
+                seriesKey = key,
+                seriesName = displayNameByKey[key] ?: key,
+                ownedItems = sortedMembers,
+                featuredItem = featured,
+                featuredItemTitle = featuredTitle,
+                featuredBookNumber = featuredNum,
+                author = author,
+                ownedCount = sortedMembers.size,
+                totalKnownCount = totalMergedCount,
+                isCrossShelf = crossShelfKeys.contains(key)
+            )
+        )
+    }
+
+    return groups.sortedWith { a, b -> compareNatural(a.seriesName, b.seriesName) }
+}
+
+/**
+ * Collects all distinct series names across Audiobooks, eBooks, saved manual/AI metadata,
+ * and seriesCatalog, preserving manual series casing first so quick-pick chips stay typo-free.
  */
 fun collectAllKnownSeriesNames(
     books: List<Audiobook>,
@@ -305,26 +650,21 @@ fun collectAllKnownSeriesNames(
     customMetaMap: Map<String, CustomBookMeta>
 ): List<String> {
     val byLower = LinkedHashMap<String, String>()
-    // 1) Manual custom series names first so user-preferred capitalization wins
     customMetaMap.values.forEach { meta ->
         val s = meta.customSeries.trim()
-        if (s.isNotEmpty()) {
-            byLower.putIfAbsent(s.lowercase(Locale.ROOT), s)
-        }
+        if (s.isNotEmpty()) byLower.putIfAbsent(normalizeSeriesKey(s), s)
     }
-    // 2) Auto-detected series from Audiobooks
+    customMetaMap.values.forEach { meta ->
+        val s = meta.aiSeries.trim()
+        if (s.isNotEmpty()) byLower.putIfAbsent(normalizeSeriesKey(s), s)
+    }
     books.forEach { b ->
         val s = resolveEffectiveSeriesName(b.id, b.series, b.title, customMetaMap)
-        if (s.isNotEmpty()) {
-            byLower.putIfAbsent(s.lowercase(Locale.ROOT), s)
-        }
+        if (s.isNotEmpty()) byLower.putIfAbsent(normalizeSeriesKey(s), s)
     }
-    // 3) Auto-detected series from eBooks
     ebooks.forEach { eb ->
         val s = resolveEffectiveSeriesName(eb.id, "", eb.title, customMetaMap)
-        if (s.isNotEmpty()) {
-            byLower.putIfAbsent(s.lowercase(Locale.ROOT), s)
-        }
+        if (s.isNotEmpty()) byLower.putIfAbsent(normalizeSeriesKey(s), s)
     }
     return byLower.values.sortedWith { a, b -> compareNatural(a, b) }
 }

@@ -218,12 +218,14 @@ fun shouldInterceptVolumeKeyForEbook(
     settingEnabled: Boolean,
     isEbookReaderActive: Boolean,
     isAudiobookPlaying: Boolean,
-    isEbookTtsPlaying: Boolean
+    isEbookTtsPlaying: Boolean,
+    isModalBlocking: Boolean = false
 ): Boolean {
     if (!settingEnabled) return false
     if (!isEbookReaderActive) return false
     if (isAudiobookPlaying) return false
     if (isEbookTtsPlaying) return false
+    if (isModalBlocking) return false
     return true
 }
 

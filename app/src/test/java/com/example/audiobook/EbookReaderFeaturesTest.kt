@@ -174,5 +174,15 @@ class EbookReaderFeaturesTest {
                 isEbookTtsPlaying = true
             )
         )
+        // Modal dialog or bottom sheet blocking reader -> do not intercept volume keys
+        assertFalse(
+            shouldInterceptVolumeKeyForEbook(
+                settingEnabled = true,
+                isEbookReaderActive = true,
+                isAudiobookPlaying = false,
+                isEbookTtsPlaying = false,
+                isModalBlocking = true
+            )
+        )
     }
 }
