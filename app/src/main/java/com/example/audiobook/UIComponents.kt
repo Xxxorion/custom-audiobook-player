@@ -525,7 +525,7 @@ val QUOTE_CARD_TEMPLATES = listOf(
     )
 )
 
-private fun loadAllEbookHighlights(repository: AudiobookRepository): List<EbookHighlight> {
+internal fun loadAllEbookHighlights(repository: AudiobookRepository): List<EbookHighlight> {
     val list = mutableListOf<EbookHighlight>()
     try {
         val arr = repository.loadHighlightsJsonArray()
@@ -3321,7 +3321,8 @@ fun EpubReaderScreen(
     volumeKeyPageTurnEvents: SharedFlow<Int>? = null,
     onReaderActiveChanged: (Boolean) -> Unit = {},
     onTtsPlayingChanged: (Boolean) -> Unit = {},
-    onModalOverlayChanged: (Boolean) -> Unit = {}
+    onModalOverlayChanged: (Boolean) -> Unit = {},
+    onOpenRecapGlossary: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember { repository.getPreferences() }
@@ -3752,6 +3753,12 @@ fun EpubReaderScreen(
                                             tint = if (isTtsPlaying) MaterialTheme.colorScheme.primary else accentColor
                                         )
                                     }
+                                }
+                                IconButton(
+                                    onClick = onOpenRecapGlossary,
+                                    modifier = Modifier.testTag("ebook_recap_glossary_button")
+                                ) {
+                                    Icon(Icons.Default.AutoStories, contentDescription = "Recap & Glossary", tint = accentColor)
                                 }
                                 IconButton(onClick = { showQuotesHubSheet = true }) {
                                     Icon(Icons.Default.FormatQuote, contentDescription = "Quotes & Highlights Hub", tint = accentColor)
@@ -6635,6 +6642,7 @@ fun NowPlayingScreen(
     onOpenBookmarks: () -> Unit,
     onOpenSpeed: () -> Unit,
     onEnterCarMode: () -> Unit,
+    onOpenRecapGlossary: () -> Unit = {},
     onVolumeChange: (Float) -> Unit,
     chapterStartMs: Long = 0L,
     chapterDurationMs: Long = 0L
@@ -6963,6 +6971,14 @@ fun NowPlayingScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Pins")
                         }
+                        OutlinedButton(
+                            onClick = onOpenRecapGlossary,
+                            modifier = Modifier.testTag("audio_recap_glossary_button")
+                        ) {
+                            Icon(Icons.Default.AutoStories, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Recap")
+                        }
                     }
 
                     ControlsCard()
@@ -6996,6 +7012,12 @@ fun NowPlayingScreen(
                         }
                         IconButton(onClick = onOpenBookmarks) {
                             Icon(Icons.Default.Bookmark, contentDescription = "Bookmarks", tint = MaterialTheme.colorScheme.primary)
+                        }
+                        IconButton(
+                            onClick = onOpenRecapGlossary,
+                            modifier = Modifier.testTag("audio_recap_glossary_button")
+                        ) {
+                            Icon(Icons.Default.AutoStories, contentDescription = "Recap & Glossary", tint = MaterialTheme.colorScheme.primary)
                         }
                     }
 

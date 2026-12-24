@@ -637,6 +637,25 @@ class AudiobookRepository(context: Context) {
         return result
     }
 
+    fun loadRecapCache(): Map<String, CachedRecapEntry> = synchronized(stateLock) {
+        val store = ensureStoreLoaded()
+        recapCacheFromJson(store.optJSONObject("recapCache"))
+    }
+
+    fun saveRecapEntry(entry: CachedRecapEntry): Map<String, CachedRecapEntry> {
+        val cleanKey = entry.cacheKey.trim()
+        if (cleanKey.isEmpty() || entry.recapText.isBlank()) return loadRecapCache()
+        val updated = synchronized(stateLock) {
+            val store = ensureStoreLoaded()
+            val current = recapCacheFromJson(store.optJSONObject("recapCache")).toMutableMap()
+            current[cleanKey] = entry.copy(cacheKey = cleanKey)
+            store.put("recapCache", recapCacheToJson(current))
+            current.toMap()
+        }
+        scheduleStoreFlush(immediate = true)
+        return updated
+    }
+
     /**
      * Local-only Gemini API key stored strictly in private SharedPreferences —
      * NEVER written into library.json or exported .zip backups.
@@ -823,6 +842,7 @@ class AudiobookRepository(context: Context) {
             root.put("highlights", JSONArray())
             root.put("customMeta", JSONObject())
             root.put("seriesCatalog", JSONObject())
+            root.put("recapCache", JSONObject())
         } catch (t: Throwable) {
             Log.w(TAG, "Preference migration encountered non-fatal error", t)
         }
@@ -1008,7 +1028,8 @@ class AudiobookRepository(context: Context) {
                 parsedStore.has("progress") ||
                 parsedStore.has("highlights") ||
                 parsedStore.has("customMeta") ||
-                parsedStore.has("seriesCatalog")
+                parsedStore.has("seriesCatalog") ||
+                parsedStore.has("recapCache")
             if (!isValidBackup) return@withContext false
 
             synchronized(stateLock) {

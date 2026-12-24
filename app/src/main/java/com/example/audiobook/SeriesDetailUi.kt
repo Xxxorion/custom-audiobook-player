@@ -377,7 +377,8 @@ fun SeriesDetailScreen(
     onBack: () -> Unit,
     onOpenAudiobook: (Audiobook) -> Unit,
     onOpenEbook: (Ebook) -> Unit,
-    onLongPressOwnedBook: (itemId: String, title: String, author: String, detectedSeries: String) -> Unit
+    onLongPressOwnedBook: (itemId: String, title: String, author: String, detectedSeries: String) -> Unit,
+    onOpenRecapGlossary: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -459,6 +460,25 @@ fun SeriesDetailScreen(
                                 CrossShelfSeriesBadge()
                             }
                         }
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = onOpenRecapGlossary,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("series_recap_glossary_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoStories,
+                            contentDescription = "Recap & Glossary",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Recap",
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             )

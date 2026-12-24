@@ -128,6 +128,8 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
         private set
     var seriesCatalog by mutableStateOf<Map<String, List<SeriesCatalogEntry>>>(repository.loadSeriesCatalog())
         private set
+    var recapCache by mutableStateOf<Map<String, CachedRecapEntry>>(repository.loadRecapCache())
+        private set
     var customMetaRevision by mutableIntStateOf(0)
 
     var activeSeriesDetailKey by mutableStateOf<String?>(null)
@@ -338,6 +340,7 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
     fun reloadCustomMeta() {
         customMetaMap = repository.loadAllCustomBookMeta()
         seriesCatalog = repository.loadSeriesCatalog()
+        recapCache = repository.loadRecapCache()
         val activeTag = selectedTagFilter
         if (activeTag != null) {
             val allTags = collectAllKnownTags(customMetaMap)
@@ -346,6 +349,10 @@ class LibraryViewModel(val repository: AudiobookRepository) : ViewModel() {
             }
         }
         customMetaRevision++
+    }
+
+    fun saveRecapEntry(entry: CachedRecapEntry) {
+        recapCache = repository.saveRecapEntry(entry)
     }
 
     fun openSeriesDetail(seriesKey: String, seriesName: String, shelf: String) {

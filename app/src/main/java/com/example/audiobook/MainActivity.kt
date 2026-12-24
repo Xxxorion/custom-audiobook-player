@@ -533,6 +533,7 @@ fun FablewoodAudiobookApp(
     var showAddBookmarkPrompt by remember { mutableStateOf(false) }
     var showSleepMenu by remember { mutableStateOf(false) }
     var showAnalyticsDialog by remember { mutableStateOf(false) }
+    var activeRecapSheetContext by remember { mutableStateOf<RecapSheetContext?>(null) }
 
     var hasRequestedNotificationPermission by remember {
         mutableStateOf(viewModel.repository.getPreferences().getBoolean("notif_perm_requested", false))
@@ -1145,7 +1146,8 @@ fun FablewoodAudiobookApp(
                 showSpeedDialog ||
                 showAddBookmarkPrompt ||
                 showSleepMenu ||
-                showAnalyticsDialog
+                showAnalyticsDialog ||
+                activeRecapSheetContext != null
 
             LaunchedEffect(isEbookReaderVisible) {
                 viewModel.isEbookReaderActive = isEbookReaderVisible
@@ -1273,6 +1275,15 @@ fun FablewoodAudiobookApp(
                     onOpenBookmarks = { showBookmarksDialog = true },
                     onOpenSpeed = { showSpeedDialog = true },
                     onEnterCarMode = { viewModel.isCarModeActive = true },
+                    onOpenRecapGlossary = {
+                        activeRecapSheetContext = RecapSheetContext.AudiobookContext(
+                            book = activeBook,
+                            chapters = viewModel.chaptersList,
+                            currentTrackIndex = viewModel.currentTrackIndex,
+                            currentPositionMs = viewModel.currentPosition,
+                            bookmarks = viewModel.currentBookBookmarks
+                        )
+                    },
                     onVolumeChange = { vol ->
                         viewModel.playerVolume = vol
                         player.volume = vol
@@ -1587,6 +1598,16 @@ fun FablewoodAudiobookApp(
                             targetCoverBookAuthor = author
                             targetCoverDetectedSeries = detectedSeries
                             showEditSeriesTagsDialog = true
+                        },
+                        onOpenRecapGlossary = {
+                            val key = viewModel.activeSeriesDetailKey
+                            if (key != null) {
+                                activeRecapSheetContext = RecapSheetContext.SeriesContext(
+                                    seriesKey = key,
+                                    seriesName = viewModel.activeSeriesDetailName,
+                                    shelfMode = viewModel.activeSeriesDetailShelf
+                                )
+                            }
                         }
                     )
                 }
@@ -1631,7 +1652,14 @@ fun FablewoodAudiobookApp(
                         onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = true) },
                         volumeKeyPageTurnEvents = viewModel.volumeKeyPageTurnEvents,
                         onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing },
-                        onModalOverlayChanged = { open -> viewModel.isReaderInternalSheetOpen = open }
+                        onModalOverlayChanged = { open -> viewModel.isReaderInternalSheetOpen = open },
+                        onOpenRecapGlossary = {
+                            activeRecapSheetContext = RecapSheetContext.EbookContext(
+                                ebook = activeEbook,
+                                chapters = viewModel.currentEbookChapters,
+                                currentChapterIndex = viewModel.currentEbookChapterIndex
+                            )
+                        }
                     )
                 }
 
@@ -1670,7 +1698,14 @@ fun FablewoodAudiobookApp(
                                         onReloadEbook = { viewModel.selectEbook(activeEbook, openFullScreen = false) },
                                         volumeKeyPageTurnEvents = viewModel.volumeKeyPageTurnEvents,
                                         onTtsPlayingChanged = { playing -> viewModel.isEbookTtsPlaying = playing },
-                                        onModalOverlayChanged = { open -> viewModel.isReaderInternalSheetOpen = open }
+                                        onModalOverlayChanged = { open -> viewModel.isReaderInternalSheetOpen = open },
+                                        onOpenRecapGlossary = {
+                                            activeRecapSheetContext = RecapSheetContext.EbookContext(
+                                                ebook = activeEbook,
+                                                chapters = viewModel.currentEbookChapters,
+                                                currentChapterIndex = viewModel.currentEbookChapterIndex
+                                            )
+                                        }
                                     )
                                 } else {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1692,6 +1727,14 @@ fun FablewoodAudiobookApp(
                 }
             }
         }
+    }
+
+    if (activeRecapSheetContext != null) {
+        RecapGlossaryBottomSheet(
+            sheetContext = activeRecapSheetContext!!,
+            viewModel = viewModel,
+            onDismiss = { activeRecapSheetContext = null }
+        )
     }
 
     if (showDiscoveryDialog) {
